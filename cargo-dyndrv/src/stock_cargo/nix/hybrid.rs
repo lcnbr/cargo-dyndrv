@@ -1348,6 +1348,7 @@ impl<'a> Rustc<'a> {
                 Some(_) if name == b"OUT_DIR" && !self.args.iter().any(|arg| arg == "--test") => {
                     if !Self::out_dir_is_include_only(
                         dep_info,
+                        Path::new(GENERATED_OUT),
                         actual.as_deref().unwrap().as_ref(),
                     )? {
                         bail!("cannot validate cached OUT_DIR use");
@@ -1363,10 +1364,14 @@ impl<'a> Rustc<'a> {
         Ok(())
     }
 
-    fn out_dir_is_include_only(contents: &[u8], out: &Path) -> eyre::Result<bool> {
-        dep_info::out_dir_is_include_only(contents, |file| {
+    fn out_dir_is_include_only(
+        contents: &[u8],
+        dep_out: &Path,
+        actual_out: &Path,
+    ) -> eyre::Result<bool> {
+        dep_info::out_dir_is_include_only(contents, dep_out, |file| {
             if let Ok(relative) = file.strip_prefix(GENERATED_OUT) {
-                Ok(fs::read(out.join(relative))?)
+                Ok(fs::read(actual_out.join(relative))?)
             } else {
                 Ok(fs::read(file)?)
             }
@@ -1386,8 +1391,9 @@ impl<'a> Rustc<'a> {
                     Ok(Some(dep)) if dep.name == b"OUT_DIR" => {
                         !self.args.iter().any(|arg| arg == "--test")
                             && std::env::var_os("OUT_DIR").is_some_and(|out| {
-                                dep.value.as_deref() == Some(out.as_bytes())
-                                    && Self::out_dir_is_include_only(&bytes, Path::new(&out))
+                                let out = Path::new(&out);
+                                dep.value.as_deref() == Some(out.as_os_str().as_bytes())
+                                    && Self::out_dir_is_include_only(&bytes, out, out)
                                         .unwrap_or(false)
                             })
                     }

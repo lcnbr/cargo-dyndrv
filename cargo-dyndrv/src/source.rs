@@ -773,7 +773,7 @@ impl FileSystem for &WorkspaceSource {
             io::Read::read_to_end(&mut &file, &mut bytes)?;
             if cargo_config_has_environment(&bytes)? {
                 return Err(io::Error::other(
-                    "Cargo configuration with environment bindings or includes cannot be archived",
+                    "Cargo configuration with environment bindings, --config aliases, or includes cannot be archived",
                 ));
             }
             return Ok(Box::new(io::Cursor::new(bytes)));

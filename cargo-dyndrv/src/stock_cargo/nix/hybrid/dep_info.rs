@@ -1,9 +1,10 @@
 //! Rustc dep-info has separate escaping rules for paths and environment values.
 use color_eyre::eyre::{self, bail};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use syn::LitStr;
 
 const ENV: &[u8] = b"# env-dep:";
@@ -80,43 +81,120 @@ fn prerequisites(contents: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter_map(|line| line.strip_suffix(b":"))
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) =>
+            {
+                normalized.pop();
+            }
+            part => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn strip_bom_and_shebang(source: &str) -> &str {
+    fn skip_trivia(mut rest: &str) -> Option<&str> {
+        loop {
+            rest = rest.trim_start();
+            if let Some(after_line) = rest.strip_prefix("//") {
+                rest = after_line
+                    .find('\n')
+                    .map_or("", |idx| &after_line[idx + 1..]);
+                continue;
+            }
+            if let Some(mut block) = rest.strip_prefix("/*") {
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let open = block.find("/*");
+                    let close = block.find("*/")?;
+                    if let Some(open) = open
+                        && open < close
+                    {
+                        depth += 1;
+                        block = &block[open + 2..];
+                    } else {
+                        depth -= 1;
+                        block = &block[close + 2..];
+                    }
+                }
+                rest = block;
+                continue;
+            }
+            return Some(rest);
+        }
+    }
+
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if let Some(after) = source.strip_prefix("#!")
+        && !skip_trivia(after).is_some_and(|rest| rest.starts_with('['))
+    {
+        return source
+            .find('\n')
+            .map_or("", |newline| &source[newline + 1..]);
+    }
+    source
+}
+
+#[derive(Default)]
+struct OutDirScanState {
+    found_out_dir_include: bool,
+    opaque_targets: BTreeSet<PathBuf>,
+    code_targets: BTreeSet<PathBuf>,
+}
+
 pub(super) fn out_dir_is_include_only(
     contents: &[u8],
+    dep_out_dir: &Path,
     resolve: impl Fn(&Path) -> eyre::Result<Vec<u8>>,
 ) -> eyre::Result<bool> {
-    let mut found = false;
+    let mut state = OutDirScanState::default();
+    let mut unparsed = Vec::new();
     for file in prerequisites(contents).flat_map(paths) {
         let file = Path::new(OsStr::from_bytes(&file));
         let bytes = resolve(file)?;
-        if file.extension() == Some(OsStr::new("rs")) {
-            let source = std::str::from_utf8(&bytes)
-                .map_err(|_| eyre::eyre!("rustc source input is not UTF-8"))?;
-            let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-            let tokens = source
-                .parse::<TokenStream>()
-                .map_err(|_| eyre::eyre!("could not tokenize rustc source input"))?;
-            inspect_out_dir(tokens, &mut found)?;
-        } else if let Ok(source) = std::str::from_utf8(&bytes) {
-            let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-            match source.parse::<TokenStream>() {
-                Ok(tokens) => inspect_out_dir(tokens, &mut found)?,
-                Err(_)
-                    if source.contains("OUT_DIR")
-                        || source.contains("option_env")
-                        || source.contains("env!")
-                        || source.contains("env ") =>
-                {
-                    bail!("non-rs prerequisite could not be tokenized safely for OUT_DIR check");
-                }
-                Err(_) => {}
-            }
+        if let Ok(text) = std::str::from_utf8(&bytes)
+            && let Ok(tokens) = strip_bom_and_shebang(text).parse::<TokenStream>()
+        {
+            inspect_out_dir(
+                tokens,
+                file.parent().unwrap_or(Path::new("")),
+                dep_out_dir,
+                false,
+                &mut state,
+            )?;
+        } else {
+            unparsed.push(normalize_path(file));
         }
     }
-    Ok(found)
+    for path in unparsed {
+        if !state.opaque_targets.contains(&path) || state.code_targets.contains(&path) {
+            bail!("rustc prerequisite could not be tokenized for OUT_DIR check");
+        }
+    }
+    Ok(state.found_out_dir_include)
 }
 
-fn inspect_out_dir(tokens: TokenStream, found: &mut bool) -> eyre::Result<()> {
-    fn call(tokens: &[TokenTree], names: &[&str]) -> Option<TokenStream> {
+fn inspect_out_dir(
+    tokens: TokenStream,
+    file_dir: &Path,
+    dep_out_dir: &Path,
+    in_attribute: bool,
+    state: &mut OutDirScanState,
+) -> eyre::Result<()> {
+    fn bare_ident(ident: &proc_macro2::Ident) -> String {
+        let raw = ident.to_string();
+        raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
+    }
+
+    fn call(tokens: &[TokenTree], names: &[&str]) -> Option<(String, Delimiter, TokenStream)> {
         let [
             TokenTree::Ident(name),
             TokenTree::Punct(bang),
@@ -125,10 +203,9 @@ fn inspect_out_dir(tokens: TokenStream, found: &mut bool) -> eyre::Result<()> {
         else {
             return None;
         };
-        (names.iter().any(|expected| name == expected)
-            && bang.as_char() == '!'
-            && args.delimiter() == Delimiter::Parenthesis)
-            .then(|| args.stream())
+        let bare = bare_ident(name);
+        (names.iter().any(|expected| bare == *expected) && bang.as_char() == '!')
+            .then(|| (bare, args.delimiter(), args.stream()))
     }
 
     fn string(token: &TokenTree) -> Option<String> {
@@ -140,84 +217,139 @@ fn inspect_out_dir(tokens: TokenStream, found: &mut bool) -> eyre::Result<()> {
         None
     }
 
-    fn env_macro(tokens: &[TokenTree]) -> Option<TokenStream> {
-        let [
-            TokenTree::Ident(name),
-            TokenTree::Punct(bang),
-            TokenTree::Group(args),
-        ] = tokens
-        else {
-            return None;
-        };
-        let raw = name.to_string();
-        let bare = raw.strip_prefix("r#").unwrap_or(&raw);
-        (matches!(bare, "env" | "option_env") && bang.as_char() == '!').then(|| args.stream())
+    fn strip_trailing_comma(tokens: &[TokenTree]) -> &[TokenTree] {
+        match tokens {
+            [head @ .., TokenTree::Punct(comma)] if comma.as_char() == ',' => head,
+            all => all,
+        }
     }
 
     fn valid_other_env_args(stream: TokenStream) -> bool {
         let args: Vec<_> = stream.into_iter().collect();
         let check_name =
             |token: &TokenTree| string(token).is_some_and(|text| !text.contains("OUT_DIR"));
-        match args.as_slice() {
+        match strip_trailing_comma(&args) {
             [first] => check_name(first),
-            [first, TokenTree::Punct(comma)] => comma.as_char() == ',' && check_name(first),
             [first, TokenTree::Punct(comma), message] => {
                 comma.as_char() == ',' && check_name(first) && check_name(message)
-            }
-            [
-                first,
-                TokenTree::Punct(comma),
-                message,
-                TokenTree::Punct(trailing),
-            ] => {
-                comma.as_char() == ','
-                    && trailing.as_char() == ','
-                    && check_name(first)
-                    && check_name(message)
             }
             _ => false,
         }
     }
 
-    fn include(tokens: &[TokenTree]) -> bool {
-        let Some(args) = call(tokens, &["include", "include_str", "include_bytes"]) else {
-            return false;
-        };
-        let Some(concat) = call(&args.into_iter().collect::<Vec<_>>(), &["concat"]) else {
-            return false;
+    fn parse_out_dir_concat(args: &[TokenTree]) -> Option<String> {
+        let (_, Delimiter::Parenthesis, concat) = call(strip_trailing_comma(args), &["concat"])?
+        else {
+            return None;
         };
         let concat: Vec<_> = concat.into_iter().collect();
-        let [env @ .., TokenTree::Punct(comma), suffix] = concat.as_slice() else {
-            return false;
+        let [env @ .., TokenTree::Punct(comma), suffix] = strip_trailing_comma(&concat) else {
+            return None;
         };
-        if comma.as_char() != ',' || string(suffix).is_none_or(|text| text.contains("OUT_DIR")) {
-            return false;
+        let suffix = string(suffix)?;
+        if comma.as_char() != ',' || suffix.contains("OUT_DIR") {
+            return None;
         }
-        let Some(env) = call(env, &["env"]) else {
-            return false;
+        let (_, Delimiter::Parenthesis, env_stream) = call(env, &["env"])? else {
+            return None;
         };
-        let env: Vec<_> = env.into_iter().collect();
-        matches!(env.as_slice(), [name] if string(name).as_deref() == Some("OUT_DIR"))
+        let env_tokens: Vec<_> = env_stream.into_iter().collect();
+        matches!(
+            strip_trailing_comma(&env_tokens),
+            [name] if string(name).as_deref() == Some("OUT_DIR")
+        )
+        .then_some(suffix)
     }
 
     let tokens: Vec<_> = tokens.into_iter().collect();
     let mut rest = tokens.as_slice();
     while let [token, tail @ ..] = rest {
-        if rest.get(..3).is_some_and(include) {
-            *found = true;
-            rest = &rest[3..];
-            continue;
+        if let Some((macro_name, delimiter, stream)) = rest
+            .get(..3)
+            .and_then(|slice| call(slice, &["include", "include_str", "include_bytes"]))
+        {
+            let args: Vec<_> = stream.into_iter().collect();
+            if delimiter == Delimiter::Parenthesis
+                && let Some(suffix) = parse_out_dir_concat(&args)
+            {
+                state.found_out_dir_include = true;
+                let joined = [dep_out_dir.as_os_str().as_bytes(), suffix.as_bytes()].concat();
+                let target = normalize_path(Path::new(OsStr::from_bytes(&joined)));
+                if macro_name == "include" {
+                    state.code_targets.insert(target);
+                } else {
+                    state.opaque_targets.insert(target);
+                }
+                rest = &rest[3..];
+                continue;
+            }
+            if let [single] = strip_trailing_comma(&args)
+                && let Some(literal_path) = string(single)
+                && !literal_path.contains("OUT_DIR")
+            {
+                let target = normalize_path(&file_dir.join(literal_path));
+                if macro_name == "include" {
+                    state.code_targets.insert(target);
+                } else {
+                    state.opaque_targets.insert(target);
+                }
+                rest = &rest[3..];
+                continue;
+            }
+            if macro_name == "include" {
+                bail!("include! alongside OUT_DIR requires a literal or OUT_DIR concat path");
+            }
         }
-        if let Some(env_args) = rest.get(..3).and_then(env_macro) {
+        if let Some((_, _, env_args)) = rest
+            .get(..3)
+            .and_then(|slice| call(slice, &["env", "option_env"]))
+        {
             if !valid_other_env_args(env_args) {
                 bail!("env! or option_env! requires a non-OUT_DIR string literal");
             }
             rest = &rest[3..];
             continue;
         }
+        if in_attribute
+            && let [TokenTree::Ident(name), TokenTree::Punct(eq), value, ..] = rest
+            && bare_ident(name) == "path"
+            && eq.as_char() == '='
+        {
+            let Some(literal_path) = string(value).filter(|text| !text.contains("OUT_DIR")) else {
+                bail!("non-literal #[path] attribute alongside OUT_DIR");
+            };
+            state
+                .code_targets
+                .insert(normalize_path(&file_dir.join(literal_path)));
+        }
+        let next_attr = matches!(
+            rest,
+            [TokenTree::Punct(hash), TokenTree::Group(group), ..]
+                if hash.as_char() == '#' && group.delimiter() == Delimiter::Bracket
+        ) || matches!(
+            rest,
+            [TokenTree::Punct(hash), TokenTree::Punct(bang), TokenTree::Group(group), ..]
+                if hash.as_char() == '#'
+                    && bang.as_char() == '!'
+                    && group.delimiter() == Delimiter::Bracket
+        );
+        if next_attr {
+            let index = if matches!(rest.get(1), Some(TokenTree::Punct(_))) {
+                2
+            } else {
+                1
+            };
+            if let Some(TokenTree::Group(group)) = rest.get(index) {
+                inspect_out_dir(group.stream(), file_dir, dep_out_dir, true, state)?;
+                rest = &rest[index + 1..];
+                continue;
+            }
+        }
         match token {
-            TokenTree::Group(group) => inspect_out_dir(group.stream(), found)?,
-            TokenTree::Ident(name) if name == "OUT_DIR" || name == "r#OUT_DIR" => {
+            TokenTree::Group(group) => {
+                inspect_out_dir(group.stream(), file_dir, dep_out_dir, in_attribute, state)?;
+            }
+            TokenTree::Ident(name) if bare_ident(name) == "OUT_DIR" => {
                 bail!("OUT_DIR appears outside a supported include call");
             }
             TokenTree::Literal(literal)
@@ -361,21 +493,31 @@ mod tests {
 
     #[test]
     fn out_dir_dep_info_requires_only_literal_include_calls() {
-        let deps = b"crate.d: src.rs /generated/source\\ file.rs /generated/extra.inc /generated/blob.bin\n\nsrc.rs:\n/generated/source\\ file.rs:\n/generated/extra.inc:\n/generated/blob.bin:\n# env-dep:OUT_DIR=/generated\n";
-        let valid = r#"include!(concat!(env!("OUT_DIR"), "/source file.rs")); const V: &str = env!("CARGO_PKG_VERSION");"#;
+        let deps = b"crate.d: src.rs /generated/source\\ file.rs /generated/extra.inc /generated/blob.bin fixture.rs\n\nsrc.rs:\n/generated/source\\ file.rs:\n/generated/extra.inc:\n/generated/blob.bin:\nfixture.rs:\n# env-dep:OUT_DIR=/generated\n";
+        let valid = r#"
+            include!(concat!(env!("OUT_DIR"), "/source file.rs"));
+            include!(concat!(env!("OUT_DIR"), "/extra.inc"));
+            const BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blob.bin"));
+            const FIXTURE: &[u8] = include_bytes!("fixture.rs");
+            const V: &str = env!("CARGO_PKG_VERSION");
+        "#;
         for generated in [
             r#"const N: usize = env!("OUT_DIR").len();"#,
             r#"const N: usize = env!(concat!("OUT_", "DIR")).len();"#,
+            "#!/usr/bin/tool (\nconst N: usize = env\n!(concat!(\"OUT_\", \"DIR\")).len();",
+            "const BAD: &str = \"unterminated;",
             r#"const P: Option<&str> = option_env!(concat!("OUT_", "DIR"));"#,
             r#"const P: Option<&str> = option_env!(r"OUT_DIR");"#,
             r#"const P: &str = env!("OUT_\x44IR");"#,
             r#"other!(env!("OUT_DIR"));"#,
         ] {
             assert!(
-                out_dir_is_include_only(deps, |path| {
+                out_dir_is_include_only(deps, Path::new("/generated"), |path| {
                     Ok(if path == Path::new("src.rs") {
                         valid.as_bytes().to_vec()
-                    } else if path == Path::new("/generated/blob.bin") {
+                    } else if path == Path::new("/generated/blob.bin")
+                        || path == Path::new("fixture.rs")
+                    {
                         vec![0xff, 0x00, 0xfe]
                     } else if path == Path::new("/generated/extra.inc") {
                         b"const EXTRA: usize = 1;".to_vec()
@@ -387,10 +529,12 @@ mod tests {
                 "{generated}"
             );
             assert!(
-                out_dir_is_include_only(deps, |path| {
+                out_dir_is_include_only(deps, Path::new("/generated"), |path| {
                     Ok(if path == Path::new("src.rs") {
                         valid.as_bytes().to_vec()
-                    } else if path == Path::new("/generated/blob.bin") {
+                    } else if path == Path::new("/generated/blob.bin")
+                        || path == Path::new("fixture.rs")
+                    {
                         vec![0xff, 0x00, 0xfe]
                     } else if path == Path::new("/generated/extra.inc") {
                         generated.as_bytes().to_vec()
@@ -403,21 +547,25 @@ mod tests {
             );
         }
         assert!(
-            out_dir_is_include_only(deps, |path| {
+            out_dir_is_include_only(deps, Path::new("/generated"), |path| {
                 Ok(if path == Path::new("src.rs") {
                     valid.as_bytes().to_vec()
-                } else if path == Path::new("/generated/blob.bin") {
+                } else if path == Path::new("/generated/blob.bin")
+                    || path == Path::new("fixture.rs")
+                {
                     vec![0xff, 0x00, 0xfe]
                 } else {
-                    b"fn generated() {}".to_vec()
+                    b"#!/usr/bin/tool (\nfn generated() {}".to_vec()
                 })
             })
             .unwrap()
         );
         assert!(
-            !out_dir_is_include_only(deps, |_| {
-                Ok(format!("// {valid}\nproc_macro_generated_env!();").into_bytes())
-            })
+            !out_dir_is_include_only(
+                b"crate.d: src.rs\n\nsrc.rs:\n# env-dep:OUT_DIR=/generated\n",
+                Path::new("/generated"),
+                |_| Ok(format!("/* {valid} */\nproc_macro_generated_env!();").into_bytes()),
+            )
             .unwrap()
         );
     }
