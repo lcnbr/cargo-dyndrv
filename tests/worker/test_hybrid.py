@@ -241,8 +241,7 @@ mod generated_file;
                     )
                 )
                 fixture = (workspace, stage, config, layout)
-                if "CARGO_BUILD_BUILD_DIR" in environment:
-                    cleanup.callback(clean_intermediates, fixture)
+                cleanup.callback(clean_intermediates, fixture)
                 return fixture
 
             def intermediates(fixture):
@@ -957,13 +956,15 @@ fn main() {
                     )
                 )
                 physical_build = Path(metadata["build_directory"])
-                self.assertTrue(
-                    physical_build.is_relative_to(fixture)
-                    or physical_build.is_relative_to(
-                        Path(environment["CARGO_BUILD_BUILD_DIR"]).parent
+                if "CARGO_BUILD_BUILD_DIR" in environment:
+                    self.assertTrue(
+                        physical_build.is_relative_to(fixture)
+                        or physical_build.is_relative_to(
+                            Path(environment["CARGO_BUILD_BUILD_DIR"]).parent
+                        )
                     )
-                )
-                self.addCleanup(shutil.rmtree, physical_build, True)
+                if physical_build != fixture / "target":
+                    self.addCleanup(shutil.rmtree, physical_build, True)
                 command = [
                     self.driver,
                     "hybrid-cargo",
@@ -1073,14 +1074,15 @@ fn main() {
             (baseline[0] / "optional.txt").unlink()
             baseline_env.pop("GITHUB_TOKEN")
             baseline_env.pop("CARGO_PKG_CALLER_SECRET")
+            result = subprocess.check_output(
+                [cargo, "metadata", "--format-version=1", "--no-deps", "--offline"],
+                cwd=baseline[0],
+                env=baseline_env,
+            )
+            build_dir = Path(json.loads(result)["build_directory"])
             if template_path := environment.get("CARGO_BUILD_BUILD_DIR"):
-                result = subprocess.check_output(
-                    [cargo, "metadata", "--format-version=1", "--no-deps", "--offline"],
-                    cwd=baseline[0],
-                    env=baseline_env,
-                )
-                build_dir = Path(json.loads(result)["build_directory"])
                 self.assertIn(Path(template_path).parent, build_dir.parents)
+            if build_dir != baseline[1] / "target":
                 self.addCleanup(shutil.rmtree, build_dir, True)
             run("cargo cold", [cargo, "build"], env=baseline_env, cwd=baseline[0])
             for _ in range(5):

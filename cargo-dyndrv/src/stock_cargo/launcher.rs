@@ -4,7 +4,7 @@ use crate::source::{CARGO_CONFIG_NAMES, cargo_config_has_environment, resolve_ta
 use color_eyre::eyre::{self, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -46,17 +46,55 @@ struct Workspace {
     packages: Vec<Package>,
 }
 
+fn cargo_home_dir(cwd: &Path, environment: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
+    environment
+        .get(OsStr::new("CARGO_HOME"))
+        .filter(|value| !value.is_empty())
+        .map(|path| cwd.join(path))
+        .or_else(|| {
+            environment
+                .get(OsStr::new("HOME"))
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".cargo"))
+        })
+        .or_else(|| env::home_dir().map(|home| home.join(".cargo")))
+}
+
+fn cli_config_args(program: &OsStr, args: &[OsString]) -> Result<Vec<OsString>, ()> {
+    if Path::new(program).file_name() != Some(OsStr::new("cargo")) {
+        return Ok(Vec::new());
+    }
+    let mut configs = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--config" {
+            let value = iter.next().ok_or(())?;
+            configs.push(value.clone());
+        } else if let Some(value) = arg.as_os_str().as_bytes().strip_prefix(b"--config=") {
+            configs.push(OsStr::from_bytes(value).to_owned());
+        }
+    }
+    Ok(configs)
+}
+
 impl Workspace {
     fn discover(
         cargo: &Path,
         workspace: &Path,
         target: &Path,
         vendor_config: Option<&Path>,
+        cli_configs: &[OsString],
         environment: &BTreeMap<OsString, OsString>,
     ) -> eyre::Result<Self> {
         let mut command = Command::new(cargo);
         command.args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
         if let Some(config) = vendor_config {
+            command.arg("--config").arg(config);
+        }
+        for config in cli_configs {
             command.arg("--config").arg(config);
         }
         let output = command
@@ -84,6 +122,8 @@ struct Package {
 struct BuildDirectory {
     cargo: PathBuf,
     template: Option<OsString>,
+    #[serde(default)]
+    cli_configs: Vec<OsString>,
     signatures: BTreeMap<PathBuf, Option<[i128; 7]>>,
     build_directory: PathBuf,
 }
@@ -102,18 +142,98 @@ impl BuildDirectory {
         ])
     }
 
+    fn parse_build_dir_toml(bytes: &[u8]) -> Result<Option<OsString>, ()> {
+        let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+        let table: toml::Table = text.parse().map_err(|_| ())?;
+        if table.contains_key("include") {
+            return Err(());
+        }
+        let Some(build) = table.get("build") else {
+            return Ok(None);
+        };
+        let build_table = build.as_table().ok_or(())?;
+        let Some(value) = build_table.get("build-dir") else {
+            return Ok(None);
+        };
+        value
+            .as_str()
+            .map(|dir| Some(OsString::from(dir)))
+            .ok_or(())
+    }
+
+    fn configured_template(
+        workspace: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        cli_configs: Option<&[OsString]>,
+    ) -> Option<OsString> {
+        let cli_configs = cli_configs?;
+        if environment.contains_key(OsStr::new("CARGO_INCLUDE")) {
+            return None;
+        }
+        for config in cli_configs.iter().rev() {
+            let candidate = workspace.join(Path::new(config));
+            let bytes = if candidate.is_file() {
+                fs::read(&candidate).ok()?
+            } else {
+                config.as_bytes().to_vec()
+            };
+            match Self::parse_build_dir_toml(&bytes) {
+                Err(()) => return None,
+                Ok(Some(value)) => return Some(value),
+                Ok(None) => {}
+            }
+        }
+        if let Some(value) = environment.get(OsStr::new("CARGO_BUILD_BUILD_DIR")) {
+            return Some(value.clone());
+        }
+        let mut visited = BTreeSet::new();
+        let directories = workspace
+            .ancestors()
+            .map(|root| root.join(".cargo"))
+            .chain(cargo_home_dir(workspace, environment));
+        for directory in directories {
+            if !visited.insert(directory.clone()) {
+                continue;
+            }
+            // Cargo prefers `.cargo/config` and ignores `config.toml` in the
+            // same directory when both exist.
+            let chosen = if directory.join("config").symlink_metadata().is_ok() {
+                Some(directory.join("config"))
+            } else if directory.join("config.toml").symlink_metadata().is_ok() {
+                Some(directory.join("config.toml"))
+            } else {
+                None
+            };
+            if let Some(path) = chosen {
+                let bytes = fs::read(&path).ok()?;
+                match Self::parse_build_dir_toml(&bytes) {
+                    Err(()) => return None,
+                    Ok(Some(value)) => return Some(value),
+                    Ok(None) => {}
+                }
+            }
+        }
+        None
+    }
+
     fn read(
         layout: &Layout,
         workspace: &Path,
         target: &Path,
         environment: &BTreeMap<OsString, OsString>,
+        program: &OsStr,
+        args: &[OsString],
     ) -> eyre::Result<Self> {
         let cache = layout.logical.join("build-directory.json");
-        let template = env::var_os("CARGO_BUILD_BUILD_DIR");
+        let parsed_cli = cli_config_args(program, args);
+        let template =
+            Self::configured_template(workspace, environment, parsed_cli.as_deref().ok());
+        let cli_configs = parsed_cli.unwrap_or_default();
         if let Ok(bytes) = fs::read(&cache)
             && let Ok(saved) = serde_json::from_slice::<Self>(&bytes)
             && saved.cargo == layout.cargo
             && saved.template == template
+            && saved.cli_configs == cli_configs
             && saved
                 .signatures
                 .iter()
@@ -126,6 +246,7 @@ impl BuildDirectory {
             workspace,
             target,
             Some(&layout.vendor_config),
+            &cli_configs,
             environment,
         )?;
         if metadata.workspace_root != workspace {
@@ -136,14 +257,17 @@ impl BuildDirectory {
             workspace.join("Cargo.lock"),
             layout.vendor_config.clone(),
         ];
-        if let Some(home) = env::var_os("CARGO_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::home_dir().map(|p| p.join(".cargo")))
-        {
+        if let Some(home) = cargo_home_dir(workspace, environment) {
             files.extend([home.join("config"), home.join("config.toml")]);
         }
         for root in workspace.ancestors() {
             files.extend([root.join(".cargo/config"), root.join(".cargo/config.toml")]);
+        }
+        for config in &cli_configs {
+            let candidate = workspace.join(Path::new(config));
+            if candidate.symlink_metadata().is_ok() {
+                files.push(candidate);
+            }
         }
         for package in metadata.packages {
             if let Some(directory) = package.manifest_path.parent() {
@@ -154,6 +278,7 @@ impl BuildDirectory {
         let saved = Self {
             cargo: layout.cargo.clone(),
             template,
+            cli_configs,
             signatures: files
                 .into_iter()
                 .map(|path| {
@@ -173,23 +298,30 @@ impl BuildDirectory {
         if self.build_directory == target {
             return Ok(layout.physical_target());
         }
+        if self.build_directory.starts_with(&layout.logical) {
+            return Ok(layout.stage.join("build"));
+        }
         let parent = self
             .build_directory
             .parent()
             .ok_or_else(|| eyre::eyre!("invalid Cargo build directory"))?;
         // Cargo computes the logical path with its own template expansion. Keep
-        // the exported template and put the physical intermediates beside it.
+        // the configured template and put the physical intermediates beside it.
         if self
             .template
             .as_deref()
             .is_some_and(|value| value.to_string_lossy().ends_with("/{workspace-path-hash}"))
         {
             use harmonia_utils_hash::{Algorithm::SHA256, HashFormat};
-            use std::os::unix::ffi::OsStrExt;
             let name = SHA256.digest(layout.physical_workspace.as_os_str().as_bytes());
-            Ok(parent.join(format!("hybrid-{}", name.as_base16().as_bare())))
-        } else if self.build_directory.starts_with(&layout.logical) {
-            Ok(layout.stage.join("build"))
+            let physical = parent.join(format!("hybrid-{}", name.as_base16().as_bare()));
+            if resolve_target_directory(&physical)? != physical
+                || physical.starts_with(&layout.physical_workspace)
+                || layout.physical_workspace.starts_with(&physical)
+            {
+                bail!("hybrid build directory must be canonical and separate from the workspace");
+            }
+            Ok(physical)
         } else {
             bail!("hybrid mode requires a workspace-specific Cargo build-dir template");
         }
@@ -217,6 +349,8 @@ impl Layout {
     fn mount(
         &self,
         environment: &BTreeMap<OsString, OsString>,
+        program: &OsStr,
+        args: &[OsString],
     ) -> eyre::Result<(BuildDirectory, PathBuf, Vec<File>)> {
         for path in [&self.physical_workspace, &self.stage, &self.logical] {
             if !path.is_absolute() || path.canonicalize()? != *path {
@@ -236,7 +370,7 @@ impl Layout {
             source_wrap::overlay::bind_directory(&package.source, &package.target)?;
         }
         let target = self.logical.join("target");
-        let build = BuildDirectory::read(self, &workspace, &target, environment)?;
+        let build = BuildDirectory::read(self, &workspace, &target, environment, program, args)?;
         let physical = build.physical(self, &target)?;
         let physical_target = self.physical_target();
         self.validate_target(&physical_target)?;
@@ -254,6 +388,8 @@ impl Layout {
     fn mount(
         &self,
         _environment: &BTreeMap<OsString, OsString>,
+        _program: &OsStr,
+        _args: &[OsString],
     ) -> eyre::Result<(BuildDirectory, PathBuf, Vec<File>)> {
         bail!("hybrid workspace mounts require Linux")
     }
@@ -350,10 +486,7 @@ fn cargo_config_allows_hybrid(
     }) {
         return Ok(false);
     }
-    let cargo_home = environment
-        .get(OsStr::new("CARGO_HOME"))
-        .map(|path| cwd.join(path))
-        .or_else(|| env::home_dir().map(|home| home.join(".cargo")));
+    let cargo_home = cargo_home_dir(cwd, environment);
     let directories = cargo_home.into_iter().chain(
         cwd.ancestors()
             .chain(settings.workspace().ancestors())
@@ -422,7 +555,7 @@ pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()>
     command.args(args).env_clear().envs(&environment);
     let state = hybrid::state()?;
     let (cwd, outputs, locks, mounted) = if let Some(layout) = layout {
-        let (build, physical_build, locks) = layout.mount(&environment)?;
+        let (build, physical_build, locks) = layout.mount(&environment, program, args)?;
         let target = layout.physical_target();
         let cwd = layout.logical.join("ws");
         let outputs = vec![
@@ -449,7 +582,9 @@ pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()>
         let mut outputs = vec![target.clone(), state.clone()];
         let cargo = Path::new(program);
         if cargo.file_name().is_some_and(|name| name == "cargo")
-            && let Ok(metadata) = Workspace::discover(cargo, &cwd, &target, None, &environment)
+            && let Ok(cli_configs) = cli_config_args(program, args)
+            && let Ok(metadata) =
+                Workspace::discover(cargo, &cwd, &target, None, &cli_configs, &environment)
         {
             command
                 .env(hybrid::BUILD_DIR, &metadata.build_directory)
@@ -493,4 +628,180 @@ pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()>
     drop(locks);
     drop(session);
     Session::exit(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = if Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                env::temp_dir()
+            };
+            let path = base.join(format!(
+                "dyndrv-launcher-test-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(fs::canonicalize(path).unwrap())
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn configured_template_honors_cargo_config_precedence_and_fails_closed() {
+        let temp = TempDir::new();
+        let workspace = temp.0.join("ws");
+        let cargo_home = temp.0.join("cargo-home");
+        fs::create_dir_all(workspace.join(".cargo")).unwrap();
+        fs::create_dir_all(&cargo_home).unwrap();
+
+        let mut env_map = BTreeMap::from([(
+            OsString::from("CARGO_HOME"),
+            cargo_home.as_os_str().to_owned(),
+        )]);
+
+        fs::write(
+            cargo_home.join("config.toml"),
+            b"[build]\nbuild-dir = \"/common/cache/{workspace-path-hash}\"\n",
+        )
+        .unwrap();
+        let empty_cli: &[OsString] = &[];
+        assert_eq!(
+            BuildDirectory::configured_template(&workspace, &env_map, Some(empty_cli)),
+            Some(OsString::from("/common/cache/{workspace-path-hash}"))
+        );
+
+        // Workspace `.cargo/config.toml` overrides `$CARGO_HOME/config.toml`.
+        fs::write(
+            workspace.join(".cargo/config.toml"),
+            b"[build]\nbuild-dir = \"/shared-untemplated\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            BuildDirectory::configured_template(&workspace, &env_map, Some(empty_cli)),
+            Some(OsString::from("/shared-untemplated"))
+        );
+
+        // When `.cargo/config` exists alongside `config.toml`, Cargo ignores `config.toml`.
+        fs::write(workspace.join(".cargo/config"), b"[net]\noffline = true\n").unwrap();
+        assert_eq!(
+            BuildDirectory::configured_template(&workspace, &env_map, Some(empty_cli)),
+            Some(OsString::from("/common/cache/{workspace-path-hash}"))
+        );
+
+        // `include` in a higher-precedence config fails closed rather than falling through.
+        fs::write(
+            workspace.join(".cargo/config"),
+            b"include = [\"other.toml\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            BuildDirectory::configured_template(&workspace, &env_map, Some(empty_cli)),
+            None
+        );
+        fs::remove_file(workspace.join(".cargo/config")).unwrap();
+        fs::remove_file(workspace.join(".cargo/config.toml")).unwrap();
+
+        // `CARGO_BUILD_BUILD_DIR` overrides config files; later CLI `--config` overrides env.
+        env_map.insert(
+            OsString::from("CARGO_BUILD_BUILD_DIR"),
+            OsString::from("/env-cache/{workspace-path-hash}"),
+        );
+        assert_eq!(
+            BuildDirectory::configured_template(&workspace, &env_map, Some(empty_cli)),
+            Some(OsString::from("/env-cache/{workspace-path-hash}"))
+        );
+
+        let cli = cli_config_args(
+            OsStr::new("cargo"),
+            &[
+                OsString::from("build"),
+                OsString::from("--config"),
+                OsString::from("build.build-dir=\"/cli1/{workspace-path-hash}\""),
+                OsString::from("--config=build.build-dir=\"/cli2\""),
+            ],
+        );
+        assert_eq!(
+            BuildDirectory::configured_template(&workspace, &env_map, cli.as_deref().ok()),
+            Some(OsString::from("/cli2"))
+        );
+
+        let dangling = cli_config_args(OsStr::new("cargo"), &[OsString::from("--config")]);
+        assert!(dangling.is_err());
+        assert_eq!(
+            BuildDirectory::configured_template(&workspace, &env_map, dangling.as_deref().ok()),
+            None
+        );
+    }
+
+    #[test]
+    fn physical_build_dir_keeps_in_logical_paths_staged_and_guards_workspace() {
+        let temp = TempDir::new();
+        let workspace = temp.0.join("ws");
+        let stage = temp.0.join("stage");
+        let logical = temp.0.join("logical");
+        let cache = temp.0.join("cache/76");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(&logical).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let layout = Layout {
+            physical_workspace: workspace.clone(),
+            stage: stage.clone(),
+            logical: logical.clone(),
+            vendor_config: stage.join("vendor.toml"),
+            cargo: PathBuf::from("cargo"),
+            packages: Vec::new(),
+            physical_target: None,
+        };
+        let target = logical.join("target");
+
+        let in_logical = BuildDirectory {
+            cargo: PathBuf::from("cargo"),
+            template: Some(OsString::from(".local/{workspace-path-hash}")),
+            cli_configs: Vec::new(),
+            signatures: BTreeMap::new(),
+            build_directory: logical.join("ws/.local/76/abcd"),
+        };
+        assert_eq!(
+            in_logical.physical(&layout, &target).unwrap(),
+            stage.join("build")
+        );
+
+        let external = BuildDirectory {
+            cargo: PathBuf::from("cargo"),
+            template: Some(OsString::from("/cache/{workspace-path-hash}")),
+            cli_configs: Vec::new(),
+            signatures: BTreeMap::new(),
+            build_directory: cache.join("c09329ef0c6535"),
+        };
+        let resolved = external.physical(&layout, &target).unwrap();
+        assert_eq!(resolved.parent(), Some(cache.as_path()));
+
+        let inside_workspace = BuildDirectory {
+            cargo: PathBuf::from("cargo"),
+            template: Some(OsString::from("/ws/{workspace-path-hash}")),
+            cli_configs: Vec::new(),
+            signatures: BTreeMap::new(),
+            build_directory: workspace.join("76/c09329ef0c6535"),
+        };
+        assert!(inside_workspace.physical(&layout, &target).is_err());
+    }
 }
