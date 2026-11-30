@@ -23,15 +23,30 @@ pub const LOGICAL_ROOT: &str = "/build/source";
 pub(crate) const CARGO_CONFIG_NAMES: [&str; 2] = ["config", "config.toml"];
 
 pub(crate) fn cargo_config_has_environment(bytes: &[u8]) -> io::Result<bool> {
+    fn alias_uses_config(alias: &toml::Value) -> bool {
+        let Some(table) = alias.as_table() else {
+            return true;
+        };
+        table.values().any(|entry| match entry {
+            toml::Value::String(command) => command.contains("--config"),
+            toml::Value::Array(parts) => parts.iter().any(|part| {
+                part.as_str()
+                    .is_none_or(|arg| arg == "--config" || arg.starts_with("--config="))
+            }),
+            _ => true,
+        })
+    }
+
     let config = std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| text.parse::<toml::Table>().ok())
         .ok_or_else(|| io::Error::other("could not parse Cargo configuration"))?;
-    // Included configs may supply environment bindings too.
+    // Included configs and alias --config flags may supply environment bindings too.
     Ok(config.contains_key("include")
         || config
             .get("env")
-            .is_some_and(|env| !env.as_table().is_some_and(toml::Table::is_empty)))
+            .is_some_and(|env| !env.as_table().is_some_and(toml::Table::is_empty))
+        || config.get("alias").is_some_and(alias_uses_config))
 }
 
 pub struct WorkspaceSource {
@@ -447,7 +462,7 @@ impl WorkspaceFiles {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn prepare_mask(&self, lower: &Path, mask: &Path) -> io::Result<()> {
+    pub(crate) fn prepare_mask(&self, lower: &Path, mask: &Path) -> io::Result<std::ffi::OsString> {
         fn attribute(path: &Path, name: &CStr, value: &[u8]) -> io::Result<()> {
             let path = CString::new(path.as_os_str().as_bytes())?;
             // SAFETY: both paths are NUL terminated and value is live for its stated length.
@@ -496,7 +511,21 @@ impl WorkspaceFiles {
                 }
             }
         }
-        Ok(())
+        let root_tracked = tracked.get(&root);
+        let probe = (0u64..)
+            .map(|index| format!(".cargo-dyndrv-whiteout-probe-{index}"))
+            .find(|name| {
+                !root_tracked.is_some_and(|names| names.contains(name))
+                    && lower.join(name).symlink_metadata().is_err()
+            })
+            .expect("probe index is unbounded");
+        let sentinel = mask.join(&probe);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&sentinel)?;
+        attribute(&sentinel, c"user.overlay.whiteout", b"")?;
+        Ok(probe.into())
     }
 }
 
@@ -1143,5 +1172,22 @@ mod tests {
         fs::create_dir(source.join(".jj")).unwrap();
         assert!(WorkspaceSource::new(&source, &source, &root.join("target")).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cargo_config_environment_check_rejects_env_includes_and_config_aliases() {
+        assert!(!cargo_config_has_environment(b"[alias]\nb = \"build --release\"\n").unwrap());
+        assert!(
+            !cargo_config_has_environment(b"[alias]\nb = [\"build\", \"--release\"]\n").unwrap()
+        );
+        assert!(cargo_config_has_environment(b"[env]\nSECRET = \"1\"\n").unwrap());
+        assert!(cargo_config_has_environment(b"include = [\"extra.toml\"]\n").unwrap());
+        assert!(
+            cargo_config_has_environment(b"[alias]\nb = \"build --config extra.toml\"\n").unwrap()
+        );
+        assert!(
+            cargo_config_has_environment(b"[alias]\nb = [\"build\", \"--config=extra.toml\"]\n")
+                .unwrap()
+        );
     }
 }

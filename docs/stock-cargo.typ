@@ -96,27 +96,34 @@ when needed.
 Git and Jujutsu workspaces contribute tracked regular files, including
 sibling assets and tracked dotfiles. The launcher lists those files once per
 Cargo invocation and the wrapper checks their signatures before each workspace
-compile. For clean tracked workspaces, a private overlay gives native rustc the
+compile. For clean tracked workspaces on Linux kernels that honour lower-layer
+`userxattr` whiteouts (Linux 6.8+, verified at mount time with a sentinel
+whiteout probe), a private overlay gives native rustc the
 same filtered tree as the sandbox and leaves Cargo and runtime programs with the
-working tree. Unignored additions, tracked symlinks, or an unavailable
+working tree. Older kernels, unignored additions, tracked symlinks, or an unavailable
 tracked view keep workspace crates native. Non-VCS source capture requires
-`allow_untracked_workspace` in the hybrid settings. Jujutsu commands that
-snapshot the working copy add new non-ignored files to `@`, where they are
-tracked and eligible for archiving. Ignore sensitive paths before snapshotting. To remove a file that
-is already tracked, restore or abandon the change that added it.
+`allow_untracked_workspace` in the hybrid settings. Under Jujutsu's default
+`snapshot.auto-track`, commands that snapshot the working copy add new
+non-ignored files to `@`, where they are tracked and eligible for archiving.
+Ignore sensitive paths before snapshotting; to keep a local file on disk while
+removing it from tracking, add it to `.gitignore` and run `jj file untrack <path>`.
 
-An active Cargo configuration with `[env]` entries uses native compilation
-for the whole command. Cargo config includes also use native compilation
-because included files can supply environment bindings. Source capture rejects
+An active Cargo configuration with `[env]` entries, `CARGO_ENV_*` environment
+overrides, config `include` keys, or `[alias]` / `CARGO_ALIAS_*` definitions
+that pass `--config` uses native compilation for the whole command because
+referenced configs can supply environment bindings. Source capture rejects
 tracked `.cargo/config` and `.cargo/config.toml` files with environment
-bindings or includes, including configs below the workspace root.
+bindings, `--config` aliases, or includes, including configs below the workspace root.
 
 Build scripts are trusted code. Values they emit via `cargo:rustc-env=` become
-part of the promoted derivation, except bindings named `SYMBOLICA_LICENSE*` or
-`CARGO_DYNDRV_*`. Files they write into `OUT_DIR` become part of the generated
+part of the promoted derivation, except explicitly omitted names and prefixes
+(for example `SYMBOLICA_LICENSE*`, `CARGO_DYNDRV_*`, `NEXTEST_*`, `INSTA_*`,
+`CARGO_TARGET_*_RUNNER`, and ambient variables outside Cargo's closed compiler set).
+Files they write into `OUT_DIR` become part of the generated
 source archive. Compiler units whose dep-info records an omitted environment
-value stay local. Units that read `OUT_DIR` can use it as part of an
-`include!`, `include_str!`, or `include_bytes!` path. Promoted artifacts
+value stay local. Units that read `OUT_DIR` can use it only as a literal
+`include!`, `include_str!`, or `include_bytes!` path without non-literal `env!`
+or `option_env!` calls. Promoted artifacts
 containing the sandbox `OUT_DIR` path are rejected before delivery.
 
 Hybrid builds accept Cargo's `--target-dir` for final outputs. The worker uses

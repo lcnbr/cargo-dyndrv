@@ -339,6 +339,17 @@ fn cargo_config_allows_hybrid(
     environment: &BTreeMap<OsString, OsString>,
     args: &[OsString],
 ) -> io::Result<bool> {
+    if environment.iter().any(|(name, value)| {
+        let bytes = name.as_bytes();
+        bytes == b"CARGO_INCLUDE"
+            || bytes.starts_with(b"CARGO_ENV_")
+            || (bytes.starts_with(b"CARGO_ALIAS_")
+                && value
+                    .to_str()
+                    .is_none_or(|command| command.contains("--config")))
+    }) {
+        return Ok(false);
+    }
     let cargo_home = environment
         .get(OsStr::new("CARGO_HOME"))
         .map(|path| cwd.join(path))

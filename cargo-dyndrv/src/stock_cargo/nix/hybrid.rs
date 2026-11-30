@@ -400,13 +400,20 @@ impl Settings {
                     // The whiteout layer also suppresses names in readdir.
                     let mask = session.0.join("mask");
                     let started = Instant::now();
-                    files.prepare_mask(&self.workspace, &mask)?;
+                    let probe = files.prepare_mask(&self.workspace, &mask)?;
                     source_wrap::overlay::mount_overlay(
                         &self.workspace,
                         &target,
                         &session.0,
                         Some(&mask),
                     )?;
+                    match target.join(probe).symlink_metadata() {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(_) => {
+                            bail!("kernel overlayfs does not hide lower-layer userxattr whiteouts")
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
                     trace(&format!(
                         "tracked view setup ns: {}",
                         started.elapsed().as_nanos()
@@ -1359,9 +1366,9 @@ impl<'a> Rustc<'a> {
     fn out_dir_is_include_only(contents: &[u8], out: &Path) -> eyre::Result<bool> {
         dep_info::out_dir_is_include_only(contents, |file| {
             if let Ok(relative) = file.strip_prefix(GENERATED_OUT) {
-                Ok(fs::read_to_string(out.join(relative))?)
+                Ok(fs::read(out.join(relative))?)
             } else {
-                Ok(fs::read_to_string(file)?)
+                Ok(fs::read(file)?)
             }
         })
     }
