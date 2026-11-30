@@ -1,13 +1,19 @@
 //! Establish stable source paths without staging the working tree.
-use super::hybrid;
+use super::{Session, hybrid};
+use crate::source::resolve_target_directory;
 use color_eyre::eyre::{self, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env,
     ffi::OsString,
-    fs,
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    fs::{self, File, OpenOptions},
+    io,
+    os::fd::AsRawFd,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -64,7 +70,12 @@ impl BuildDirectory {
         ])
     }
 
-    fn read(layout: &Layout, workspace: &Path, target: &Path) -> eyre::Result<Self> {
+    fn read(
+        layout: &Layout,
+        workspace: &Path,
+        target: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+    ) -> eyre::Result<Self> {
         let cache = layout.logical.join("build-directory.json");
         let template = env::var_os("CARGO_BUILD_BUILD_DIR");
         if let Ok(bytes) = fs::read(&cache)
@@ -87,6 +98,8 @@ impl BuildDirectory {
                 "--config",
             ])
             .arg(&layout.vendor_config)
+            .env_clear()
+            .envs(environment)
             .env("CARGO_TARGET_DIR", target)
             .current_dir(workspace)
             .output()?;
@@ -165,20 +178,22 @@ impl BuildDirectory {
     }
 
     #[cfg(target_os = "linux")]
-    fn bind(&self, layout: &Layout, target: &Path) -> eyre::Result<PathBuf> {
-        let physical = self.physical(layout, target)?;
+    fn bind(&self, physical: &Path, target: &Path) -> eyre::Result<()> {
         if self.build_directory != target {
-            fs::create_dir_all(&physical)?;
+            fs::create_dir_all(physical)?;
             fs::create_dir_all(&self.build_directory)?;
-            source_wrap::overlay::bind_directory(&physical, &self.build_directory)?;
+            source_wrap::overlay::bind_directory(physical, &self.build_directory)?;
         }
-        Ok(physical)
+        Ok(())
     }
 }
 
 impl Layout {
     #[cfg(target_os = "linux")]
-    fn mount(&self) -> eyre::Result<(BuildDirectory, PathBuf)> {
+    fn mount(
+        &self,
+        environment: &BTreeMap<OsString, OsString>,
+    ) -> eyre::Result<(BuildDirectory, PathBuf, Vec<File>)> {
         for path in [&self.physical_workspace, &self.stage, &self.logical] {
             if !path.is_absolute() || path.canonicalize()? != *path {
                 bail!("hybrid mounts require canonical paths");
@@ -197,15 +212,61 @@ impl Layout {
             source_wrap::overlay::bind_directory(&package.source, &package.target)?;
         }
         let target = self.logical.join("target");
-        let build = BuildDirectory::read(self, &workspace, &target)?;
-        let physical = build.bind(self, &target)?;
-        Ok((build, physical))
+        let build = BuildDirectory::read(self, &workspace, &target, environment)?;
+        let physical = build.physical(self, &target)?;
+        let locks = self.lock_outputs(&physical, LockMode::Shared)?;
+        fs::create_dir_all(self.stage.join("target"))?;
+        build.bind(&physical, &target)?;
+        Ok((build, physical, locks))
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn mount(&self) -> eyre::Result<(BuildDirectory, PathBuf)> {
+    fn mount(
+        &self,
+        _environment: &BTreeMap<OsString, OsString>,
+    ) -> eyre::Result<(BuildDirectory, PathBuf, Vec<File>)> {
         bail!("hybrid workspace mounts require Linux")
     }
+
+    fn lock_outputs(&self, build: &Path, mode: LockMode) -> eyre::Result<Vec<File>> {
+        let mut paths = [
+            resolve_target_directory(build)?,
+            resolve_target_directory(&self.stage.join("target"))?,
+        ];
+        paths.sort();
+        let mut locks = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            if index > 0 && path == &paths[0] {
+                continue;
+            }
+            // The lock is adjacent to the physical directory and survives
+            // clean. Distinct states or policies can share those intermediates.
+            let mut name = path.as_os_str().to_owned();
+            name.push(".dyndrv.lock");
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(name)?;
+            match mode {
+                LockMode::Shared => lock.lock_shared()?,
+                LockMode::Exclusive => lock.lock()?,
+            }
+            locks.push(lock);
+        }
+        Ok(locks)
+    }
+}
+
+enum LockMode {
+    Shared,
+    Exclusive,
 }
 
 pub(super) fn clean(arguments: &[OsString]) -> eyre::Result<()> {
@@ -216,6 +277,7 @@ pub(super) fn clean(arguments: &[OsString]) -> eyre::Result<()> {
     let build: BuildDirectory =
         serde_json::from_slice(&fs::read(layout.stage.join("build-directory.json"))?)?;
     let physical = build.physical(&layout, &layout.logical.join("target"))?;
+    let _locks = layout.lock_outputs(&physical, LockMode::Exclusive)?;
     for path in [physical, layout.stage.join("target")] {
         match fs::remove_dir_all(path) {
             Ok(()) => {}
@@ -223,7 +285,7 @@ pub(super) fn clean(arguments: &[OsString]) -> eyre::Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(())
+    hybrid::prune_state()
 }
 
 pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()> {
@@ -251,16 +313,18 @@ pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()>
         bail!("hybrid-cargo requires a command after --");
     }
     let config = fs::canonicalize(config)?;
+    let settings: hybrid::Settings = serde_json::from_slice(&fs::read(&config)?)?;
+    let environment = settings.environment();
     let mut command = Command::new(program);
     command.args(args);
-    hybrid::Settings::apply(&mut command, &config, &hybrid::state()?)?;
+    let session = hybrid::Settings::apply(&mut command, &config, &hybrid::state()?, &environment)?;
     if synchronous {
         command.env(hybrid::SYNCHRONOUS, "1");
     } else {
         command.env_remove(hybrid::SYNCHRONOUS);
     }
-    if let Some(layout) = layout {
-        let (build, physical_build) = layout.mount()?;
+    let locks = if let Some(layout) = layout {
+        let (build, physical_build, locks) = layout.mount(&environment)?;
         command
             .current_dir(layout.logical.join("ws"))
             .env("CARGO_TARGET_DIR", layout.logical.join("target"))
@@ -270,6 +334,29 @@ pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()>
                 "CARGO_DYNDRV_HYBRID_PHYSICAL_TARGET",
                 layout.stage.join("target"),
             );
+        locks
+    } else {
+        Vec::new()
+    };
+    if !locks.is_empty() {
+        let descriptors: Vec<_> = locks.iter().map(AsRawFd::as_raw_fd).collect();
+        // A surviving Cargo process must keep the locks if the launcher is
+        // interrupted. Only the child clears close-on-exec on its copies.
+        // SAFETY: the descriptors remain owned by locks through spawn, and
+        // the callback uses only fcntl and errno after fork.
+        unsafe {
+            command.pre_exec(move || {
+                for &fd in &descriptors {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
     }
-    Err(command.exec().into())
+    let status = command.status()?;
+    drop(locks);
+    drop(session);
+    Session::exit(status)
 }

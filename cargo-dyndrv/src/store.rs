@@ -149,11 +149,8 @@ pub(crate) fn text_path(
     ))
 }
 
-/// The daemon resolves floating outputs by their registered derivation path.
-pub(crate) async fn query_output(
-    socket: &Path,
-    drv: &StorePath,
-) -> eyre::Result<Option<StorePath>> {
+/// Verify a known input-addressed path without resolving floating realisations.
+pub(crate) async fn verify_output(socket: &Path, output: &StorePath) -> eyre::Result<bool> {
     use harmonia_store_remote::HandshakeDaemonStore;
     use std::time::Duration;
     tokio::time::timeout(Duration::from_millis(100), async {
@@ -162,11 +159,7 @@ pub(crate) async fn query_output(
             .await?
             .handshake()
             .await?;
-        Ok(daemon
-            .query_derivation_output_map(drv)
-            .await?
-            .remove(&OUTPUT_OUT)
-            .flatten())
+        Ok(daemon.is_valid_path(output).await?)
     })
     .await?
 }

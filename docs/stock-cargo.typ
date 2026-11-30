@@ -83,22 +83,31 @@ directory and forwards rustc diagnostics and artifact notifications. It
 checks the local origin of each explicit extern before looking up the unit.
 A local or unverifiable origin keeps downstream compilation native. A store
 miss runs rustc with Cargo's jobserver and incremental directory, then queues
-eligible work. Compiler probes, Clippy workspace wrappers, and rustdoc run
-directly.
+eligible work. The wrapper computes the input-addressed output path locally.
+It contacts the daemon only to verify an output already present on disk that
+this user has not verified before. Compiler probes, Clippy workspace wrappers,
+and rustdoc run directly.
 
 `cargo-dyndrv promote` processes queued work for the selected state directory.
 The worker's `promote` action also starts the private daemon when needed. The
-promoter verifies pending source archives and uses the registered Nix
-derivation output as the lookup key. Floating results are produced by sandboxed
-compilers. An incremental invocation gets an initially empty incremental
-directory in the sandbox. Links in the promoter's GC root directory retain the
-derivation and its output.
+promoter verifies pending source archives and builds the input-addressed
+derivation in the sandbox. Workspace crates share a filtered workspace snapshot,
+including sibling files. Git workspaces contribute tracked files and ordinary
+unignored additions, with untracked dotfiles and symlinks excluded.
+An incremental invocation gets an initially empty incremental directory in
+the sandbox. Promotion stops after a compiler failure or two transport failures.
+Promotion, clean, and private-store GC prune roots and cache records after
+seven days or when their retention limit is reached.
 
 For synchronous seeding, `cargo-dyndrv nix-cargo --canonical --config FILE
 [--layout FILE] -- COMMAND ARGS` takes the same configuration and arguments
 as `hybrid-cargo` and builds eligible misses before returning artifacts to
 Cargo. The existing `nix-cargo --nix-config` command remains the audited session
-route with per-artifact receipts.
+route with per-artifact receipts and floating content-addressed outputs.
+It requires a trusted system-daemon connection because Nix 2.34.8 can accept
+unsigned floating realisations from untrusted clients. For a controlled legacy
+experiment, `CARGO_DYNDRV_UNSAFE_SYSTEM_FLOATING_CA=1` explicitly bypasses this
+check. Hybrid and canonical use input-addressed outputs.
 
 The worker defaults to `/common/build-cache/<user>/cargo-dyndrv` where that
 per-user directory is writable. Set `CARGO_DYNDRV_STATE` to choose another

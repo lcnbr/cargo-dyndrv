@@ -621,7 +621,13 @@ class Worker:
             if self.action == "clean":
                 if (stage / "build-directory.json").exists():
                     run(
-                        [self.spec["driver"], "hybrid-clean", directory / "layout.json"]
+                        [self.spec["driver"], "hybrid-clean", directory / "layout.json"],
+                        env=self.client | {"CARGO_DYNDRV_STATE": str(self.state)},
+                    )
+                else:
+                    run(
+                        [self.spec["driver"], "hybrid-prune"],
+                        env=self.client | {"CARGO_DYNDRV_STATE": str(self.state)},
                     )
                 return
             for name in ("ws", "target"):
@@ -1256,6 +1262,10 @@ class Worker:
             with locked(self.state / "daemon.lock"):
                 self.daemon.require_idle()
                 self.daemon.start()
+                run(
+                    [self.spec["driver"], "hybrid-prune"],
+                    env=self.client | {"CARGO_DYNDRV_STATE": str(self.state)},
+                )
                 run(
                     [self.spec["nix"], "store", "gc", "--store", self.daemon.url],
                     env=self.daemon.client_environment,

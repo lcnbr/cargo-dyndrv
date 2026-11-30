@@ -12,9 +12,11 @@ mod incremental;
 mod jobserver;
 mod metadata;
 use color_eyre::eyre::{self, Context, bail};
+use harmonia_protocol::types::TrustLevel;
+use harmonia_store_aterm::input_address::{UnfilledOutput, fill_outputs};
 use harmonia_store_content_address::ContentAddressMethodAlgorithm;
 use harmonia_store_derivation::{
-    derivation::{Derivation, DerivationOutput},
+    derivation::{Derivation, DerivationOutput, DerivationT},
     derived_path::SingleDerivedPath,
     placeholder::Placeholder,
 };
@@ -288,6 +290,7 @@ struct CanonicalDrv {
     references: BTreeSet<StorePath>,
     derivation: Derivation,
     path: StorePath,
+    expected_out: Option<StorePath>,
 }
 
 impl CanonicalDrv {
@@ -323,27 +326,48 @@ impl CanonicalDrv {
             .cloned()
             .chain([request_path.clone()])
             .collect();
-        let derivation = Derivation {
+        let template = DerivationT {
             name: StorePathName::from_str(&name)?,
-            outputs: BTreeMap::from([(
-                store::OUTPUT_OUT.clone(),
-                DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
-            )]),
-            inputs: all_references
-                .iter()
-                .cloned()
-                .map(SingleDerivedPath::Opaque)
-                .collect(),
+            outputs: BTreeMap::from([(store::OUTPUT_OUT.clone(), UnfilledOutput)]),
+            inputs: all_references.clone(),
             platform: store::PLATFORM.clone(),
             builder: builder.to_path_buf().into_bytes(),
             args: vec![
                 "stock-compile".into(),
                 request_path.to_absolute_path(&store_dir).into_bytes(),
             ],
-            env: BTreeMap::from([(
-                "out".into(),
-                Placeholder::standard_output(&store::OUTPUT_OUT).into_bytes(),
-            )]),
+            // Nix masks the existing out entry when hashing the final drv.
+            env: BTreeMap::from([("out".into(), Default::default())]),
+            structured_attrs: None,
+        };
+        let (expected_out, env) = if invocation.hybrid {
+            let filled = fill_outputs(&store_dir, template.clone())?;
+            (Some(filled.outputs[&store::OUTPUT_OUT].clone()), filled.env)
+        } else {
+            (
+                None,
+                BTreeMap::from([(
+                    "out".into(),
+                    Placeholder::standard_output(&store::OUTPUT_OUT).into_bytes(),
+                )]),
+            )
+        };
+        let output = expected_out.clone().map_or(
+            DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
+            DerivationOutput::InputAddressed,
+        );
+        let derivation = Derivation {
+            name: template.name,
+            outputs: BTreeMap::from([(store::OUTPUT_OUT.clone(), output)]),
+            inputs: template
+                .inputs
+                .into_iter()
+                .map(SingleDerivedPath::Opaque)
+                .collect(),
+            platform: template.platform,
+            builder: template.builder,
+            args: template.args,
+            env,
             structured_attrs: None,
         };
         let bytes = harmonia_store_aterm::print_derivation_aterm(
@@ -357,6 +381,7 @@ impl CanonicalDrv {
             references,
             derivation,
             path,
+            expected_out,
         })
     }
 
@@ -379,6 +404,15 @@ impl CanonicalDrv {
             store::add_drv_to_store(daemon, &StoreDir::default(), self.derivation, &name).await?;
         if path != self.path {
             bail!("daemon returned a different compiler derivation address");
+        }
+        if let Some(expected) = self.expected_out
+            && daemon
+                .query_derivation_output_map(&path)
+                .await?
+                .remove(&store::OUTPUT_OUT)
+                != Some(Some(expected))
+        {
+            bail!("daemon returned a different compiler output address");
         }
         Ok(path)
     }
@@ -674,6 +708,21 @@ impl Invocation {
 }
 
 impl Backend {
+    fn require_session_trust(config: &Config, daemon: &impl DaemonStore) -> eyre::Result<()> {
+        // Nix 2.34.8 system daemons can accept unsigned floating-CA realisations
+        // from untrusted clients. Legacy sessions still use floating outputs.
+        if matches!(config.store_mode, StoreMode::System)
+            && daemon.trust_level() != Some(TrustLevel::Trusted)
+            && std::env::var_os("CARGO_DYNDRV_UNSAFE_SYSTEM_FLOATING_CA").as_deref()
+                != Some(OsStr::new("1"))
+        {
+            bail!(
+                "floating-CA system sessions require a trusted daemon connection; use nix-cargo --canonical"
+            );
+        }
+        Ok(())
+    }
+
     fn configured_socket(config: &Config) -> eyre::Result<PathBuf> {
         match config.store_mode {
             StoreMode::Private => {
@@ -1067,6 +1116,7 @@ impl Backend {
             .await?
             .handshake()
             .await?;
+        Self::require_session_trust(config, &daemon)?;
         let handshake_seconds = handshake_started.elapsed().as_secs_f64();
         let mut trees = BTreeMap::new();
         let mut tree_times = Vec::new();
@@ -2022,6 +2072,7 @@ impl Backend {
             .await?
             .handshake()
             .await?;
+        Self::require_session_trust(&self.config, &daemon)?;
         if !invocation.trees.keys().any(|root| {
             invocation.cwd.starts_with(root)
                 && (!invocation.cwd.starts_with(&self.config.target)
@@ -2573,7 +2624,14 @@ impl Backend {
         );
         if invocation.hybrid && !result.status.success() {
             std::io::stderr().write_all(&result.stderr)?;
-            bail!("hybrid compiler failed with {}", result.status);
+            if result.status.code().is_none() {
+                bail!("hybrid compiler was interrupted with {}", result.status);
+            }
+            // An ordinary compiler failure records only its exit status.
+            // Promotion can quarantine this key without publishing artifacts.
+            fs::create_dir(&output)?;
+            Self::write_json(&output.join("status.json"), &result.status.into_raw())?;
+            return Ok(());
         }
         let publication_started = Instant::now();
         if let Some(products) = products {

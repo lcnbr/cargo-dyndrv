@@ -2,10 +2,18 @@
 use cargo_metadata::camino::Utf8Path;
 use color_eyre::eyre::{self, Context};
 use nix_nar::{FileSystem, FileSystemMetadata, NativeFileSystem};
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
+    process::Command,
 };
 
 pub const LOGICAL_ROOT: &str = "/build/source";
@@ -14,6 +22,10 @@ pub struct WorkspaceSource {
     pub root: PathBuf,
     compiler_state: BTreeSet<PathBuf>,
     excluded: BTreeSet<PathBuf>,
+    hybrid_files: Option<BTreeMap<PathBuf, BTreeSet<String>>>,
+    synthetic: bool,
+    #[cfg(target_os = "linux")]
+    hybrid_root: Option<fs::File>,
 }
 
 pub struct PackageSource {
@@ -202,6 +214,10 @@ impl WorkspaceSource {
             root,
             compiler_state,
             excluded: BTreeSet::new(),
+            hybrid_files: None,
+            synthetic: false,
+            #[cfg(target_os = "linux")]
+            hybrid_root: None,
         };
         source.validate(
             Utf8Path::from_path(&source.root).ok_or_else(|| eyre::eyre!("non-UTF8 source root"))?,
@@ -209,8 +225,30 @@ impl WorkspaceSource {
         Ok(source)
     }
 
-    pub(crate) fn hybrid_package(root: &Path, outputs: &[PathBuf]) -> Self {
-        let excluded = [".git", ".jj", "target"]
+    pub(crate) fn generated_dir(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            compiler_state: BTreeSet::new(),
+            excluded: BTreeSet::new(),
+            hybrid_files: None,
+            synthetic: false,
+            #[cfg(target_os = "linux")]
+            hybrid_root: None,
+        }
+    }
+
+    pub(crate) fn hybrid_workspace(root: &Path, outputs: &[PathBuf]) -> eyre::Result<Self> {
+        let mut source = Self::generated_dir(root);
+        #[cfg(target_os = "linux")]
+        {
+            source.hybrid_root = Some(
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(root)?,
+            );
+        }
+        source.excluded = [".git", ".jj", "target"]
             .iter()
             .map(|name| root.join(name))
             .chain(
@@ -220,15 +258,95 @@ impl WorkspaceSource {
                     .cloned(),
             )
             .collect();
-        Self {
-            root: root.to_path_buf(),
-            compiler_state: BTreeSet::new(),
-            excluded,
+        if root
+            .join(".git")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            // Apply the same conservative walk to jj-only and synthetic workspaces.
+            source.synthetic = true;
+            return Ok(source);
         }
+        let mut files = BTreeMap::<PathBuf, BTreeSet<String>>::new();
+        let mut directories = BTreeSet::new();
+        for (tracked, options) in [
+            (true, &["--cached"][..]),
+            (false, &["--others", "--exclude-standard"][..]),
+        ] {
+            let mut git = Command::new(option_env!("CARGO_DYNDRV_GIT").unwrap_or("git"));
+            git.env_clear();
+            for name in ["PATH", "HOME", "XDG_CONFIG_HOME"] {
+                if let Some(value) = std::env::var_os(name) {
+                    git.env(name, value);
+                }
+            }
+            let listing = git
+                .arg("-C")
+                .arg(root)
+                .args(["ls-files", "-z"])
+                .args(options)
+                .output()?;
+            if !listing.status.success() {
+                eyre::bail!("could not list hybrid workspace sources");
+            }
+            for path in listing.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+                let path = Path::new(std::ffi::OsStr::from_bytes(path));
+                if !path.components().all(|part| match part {
+                    Component::Normal(name) => {
+                        name != ".git"
+                            && name != ".jj"
+                            && (tracked || !name.as_bytes().starts_with(b"."))
+                    }
+                    _ => false,
+                }) {
+                    continue;
+                }
+                let absolute = root.join(path);
+                if source
+                    .excluded
+                    .iter()
+                    .any(|excluded| absolute.starts_with(excluded))
+                {
+                    continue;
+                }
+                // An index entry can name a removed file, a symlink or a gitlink.
+                // Resolve ancestors one component at a time without traversing links.
+                let mut directory = root.to_path_buf();
+                let mut entries = Vec::new();
+                let mut components = path.iter().peekable();
+                while let Some(name) = components.next() {
+                    let child = directory.join(name);
+                    let directory_component = components.peek().is_some();
+                    if !(directory_component && directories.contains(&child)) {
+                        let info = match child.symlink_metadata() {
+                            Ok(info) => info,
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                            Err(error) => return Err(error.into()),
+                        };
+                        if directory_component && info.is_dir() {
+                            directories.insert(child.clone());
+                        } else if directory_component || !info.is_file() {
+                            break;
+                        }
+                    }
+                    let name = name
+                        .to_str()
+                        .ok_or_else(|| eyre::eyre!("non-UTF8 workspace path"))?;
+                    entries.push((directory, name.to_owned()));
+                    directory = child;
+                }
+                if directory == absolute {
+                    for (parent, name) in entries {
+                        files.entry(parent).or_default().insert(name);
+                    }
+                }
+            }
+        }
+        source.hybrid_files = Some(files);
+        Ok(source)
     }
 
     pub(crate) fn signature(&self) -> eyre::Result<Vec<(PathBuf, [i128; 5])>> {
-        use std::os::unix::fs::MetadataExt;
         fn visit(
             source: &WorkspaceSource,
             path: &Utf8Path,
@@ -250,14 +368,12 @@ impl WorkspaceSource {
                     nanos(info.ctime(), info.ctime_nsec()),
                 ],
             ));
-            match source.metadata(path)? {
-                FileSystemMetadata::Directory => {
-                    for name in source.read_dir(path)? {
-                        visit(source, &path.join(name), entries)?;
-                    }
+            if info.is_dir() {
+                for name in source.read_dir(path)? {
+                    visit(source, &path.join(name), entries)?;
                 }
-                FileSystemMetadata::File { .. } => {}
-                _ => return Err(io::Error::other("unsupported package source")),
+            } else if !info.is_file() {
+                return Err(io::Error::other("unsupported compilation input"));
             }
             Ok(())
         }
@@ -339,6 +455,32 @@ impl FileSystem for &WorkspaceSource {
     }
 
     fn read_dir(&self, path: &Utf8Path) -> io::Result<Vec<String>> {
+        if let Some(files) = &self.hybrid_files {
+            return Ok(files
+                .get(path.as_std_path())
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect());
+        }
+        if self.synthetic {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if !name.as_bytes().starts_with(b".") && !self.excluded.contains(&entry.path()) {
+                    let kind = entry.file_type()?;
+                    if kind.is_file() || kind.is_dir() {
+                        names.push(
+                            name.into_string()
+                                .map_err(|_| io::Error::other("non-UTF8 workspace path"))?,
+                        );
+                    }
+                }
+            }
+            names.sort();
+            return Ok(names);
+        }
         let mut names = if self
             .compiler_state
             .iter()
@@ -365,6 +507,41 @@ impl FileSystem for &WorkspaceSource {
     }
 
     fn open(&self, path: &Utf8Path) -> io::Result<Self::File> {
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &self.hybrid_root {
+            let relative = path
+                .as_std_path()
+                .strip_prefix(&self.root)
+                .map_err(|_| io::Error::other("path escapes workspace source"))?;
+            let relative = CString::new(relative.as_os_str().as_bytes())?;
+            // SAFETY: open_how consists of integer fields and accepts zero
+            // for unused fields such as the mode of an existing file.
+            let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+            how.flags = (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
+            how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+            // SAFETY: root remains open and both arguments point to live values
+            // with the layout and size required by openat2.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    root.as_raw_fd(),
+                    relative.as_ptr(),
+                    &how,
+                    std::mem::size_of_val(&how),
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a successful openat2 returns a newly owned descriptor.
+            let file = unsafe { fs::File::from_raw_fd(fd as libc::c_int) };
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other(
+                    "workspace input is no longer a regular file",
+                ));
+            }
+            return Ok(file);
+        }
         NativeFileSystem {}.open(path)
     }
 }

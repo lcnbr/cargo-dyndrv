@@ -129,6 +129,7 @@
               COMPILE_WRAP = lib.getExe (makeHelper "compile-wrap");
               ENV_WRAP = lib.getExe (makeHelper "env-wrap");
               TARGET_ENV = lib.getExe (makeHelper "target-env");
+              CARGO_DYNDRV_GIT = lib.getExe final.buildPackages.git;
 
               LN = lib.getExe' final.buildPackages.coreutils "ln";
             };
@@ -159,6 +160,7 @@
           buildDynamicCrate
           ;
 
+        default = pkgs.cargo-dyndrv;
         cargo-dyndrv-dyn-cross = pkgs.pkgsCross.aarch64-multiplatform.cargo-dyndrv-dyn;
       });
 

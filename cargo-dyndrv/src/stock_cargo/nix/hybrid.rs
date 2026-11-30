@@ -1,10 +1,16 @@
 //! Native Cargo owns the mutable target. Only the promoter writes to Nix.
 use super::*;
+use serde_json::Value;
 use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(in crate::stock_cargo) const WRAPPER: &str = "dyndrv-hybrid-rustc";
 pub(super) const DEPENDENCIES: &str = "hybrid-dependencies.json";
 pub(in crate::stock_cargo) const SYNCHRONOUS: &str = "CARGO_DYNDRV_HYBRID_SYNCHRONOUS";
+mod dep_info;
+mod spool_invocation;
+
+const SESSION: &str = "CARGO_DYNDRV_HYBRID_SESSION";
 const CONFIG: &str = "CARGO_DYNDRV_HYBRID_CONFIG";
 const TARGET: &str = "/build/.cargo-dyndrv-target";
 const DEP_ROOT: &str = "/build/.cargo-dyndrv-target/deps";
@@ -35,8 +41,22 @@ pub(in crate::stock_cargo) struct Settings {
 #[derive(Deserialize, Serialize)]
 struct Source {
     path: PathBuf,
-    outputs: Vec<PathBuf>,
+    kind: SourceKind,
     expected: StorePath,
+}
+
+#[derive(Deserialize, Serialize)]
+enum SourceKind {
+    Workspace { outputs: Vec<PathBuf> },
+    Generated,
+}
+
+pub(in crate::stock_cargo) struct SessionDirectory(PathBuf);
+
+impl Drop for SessionDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -46,6 +66,7 @@ struct Promotion {
     nix: PathBuf,
     builder: PathBuf,
     inputs: BTreeSet<StorePath>,
+    #[serde(with = "spool_invocation")]
     invocation: Invocation,
     sources: Vec<Source>,
 }
@@ -55,11 +76,22 @@ struct ChangedSource;
 
 impl std::fmt::Display for ChangedSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("package changed before promotion")
+        f.write_str("source changed before promotion")
     }
 }
 
 impl std::error::Error for ChangedSource {}
+
+#[derive(Debug)]
+struct CompileFailed;
+
+impl std::fmt::Display for CompileFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("compiler failed in the promotion sandbox")
+    }
+}
+
+impl std::error::Error for CompileFailed {}
 
 struct Origin;
 
@@ -120,6 +152,17 @@ pub(in crate::stock_cargo) fn state() -> eyre::Result<PathBuf> {
     Ok(std::path::absolute(path)?)
 }
 
+fn state_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+}
+
 fn owned_directory(path: &Path) -> eyre::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -130,22 +173,99 @@ fn owned_directory(path: &Path) -> eyre::Result<()> {
 }
 
 impl Settings {
+    pub(in crate::stock_cargo) fn environment(&self) -> BTreeMap<OsString, OsString> {
+        std::env::vars_os()
+            .filter(|(name, _)| {
+                let Some(name) = name.to_str() else {
+                    return false;
+                };
+                matches!(
+                    name,
+                    "PATH"
+                        | "HOME"
+                        | "USER"
+                        | "LOGNAME"
+                        | "TMPDIR"
+                        | "TERM"
+                        | "LANG"
+                        | "SOURCE_DATE_EPOCH"
+                        | "EXTRA_MACOS_LIBS_FOR_GNU_GCC"
+                ) || [
+                    "LC_",
+                    "CARGO",
+                    "RUST",
+                    "CC",
+                    "CXX",
+                    "AR",
+                    "RANLIB",
+                    "LD",
+                    "NM",
+                    "STRIP",
+                    "OBJCOPY",
+                    "CFLAGS",
+                    "CXXFLAGS",
+                    "CPPFLAGS",
+                    "LDFLAGS",
+                    "PKG_CONFIG",
+                    "OPENSSL_",
+                    "PYO3_",
+                    "PYTHON",
+                    "CMAKE_",
+                    "BINDGEN_",
+                    "LIBCLANG_",
+                    "PROTOC",
+                    "DEP_",
+                    "NIX_",
+                    "SYMBOLICA_LICENSE",
+                ]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+                    || self.included_names.contains(name)
+            })
+            .collect()
+    }
+
     pub(in crate::stock_cargo) fn apply(
         command: &mut Command,
         config: &Path,
         state: &Path,
-    ) -> eyre::Result<()> {
+        environment: &BTreeMap<OsString, OsString>,
+    ) -> eyre::Result<SessionDirectory> {
         owned_directory(state)?;
-        let wrapper = state.join(WRAPPER);
         let executable = std::env::current_exe()?;
+        // Store paths already identify immutable binaries. Only a locally built
+        // driver needs its executable contents hashed.
+        let digest = if executable.starts_with("/nix/store") {
+            Backend::digest(executable.as_os_str().as_bytes())
+        } else {
+            Backend::digest(&fs::read(&executable)?)
+        };
+        let wrapper = state.join(format!("{WRAPPER}-{}", &digest[..16]));
         if fs::read_link(&wrapper).ok().as_ref() != Some(&executable) {
             atomic(&wrapper, |tmp| Ok(unix_fs::symlink(executable, tmp)?))?;
         }
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = state.join(format!("session-{}-{unique}", process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let session = SessionDirectory(path);
+        // Values are needed only for equality checks, so keep hashes in the
+        // private session directory and never copy the snapshot to the store.
+        let snapshot: BTreeMap<_, _> = environment
+            .iter()
+            .filter_map(|(name, value)| {
+                name.to_str()
+                    .map(|name| (name, Backend::digest(value.as_bytes())))
+            })
+            .collect();
+        save(&session.0.join("environment.json"), &snapshot)?;
         command
+            .env_clear()
+            .envs(environment)
             .env("RUSTC_WRAPPER", wrapper)
             .env(CONFIG, config)
+            .env(SESSION, &session.0)
             .env("CARGO_DYNDRV_STATE", state);
-        Ok(())
+        Ok(session)
     }
 
     fn physical_source(&self, path: &Path) -> PathBuf {
@@ -166,34 +286,78 @@ impl Settings {
 }
 
 impl Source {
-    fn view(&self) -> WorkspaceSource {
-        WorkspaceSource::hybrid_package(&self.path, &self.outputs)
+    fn view(path: &Path, kind: &SourceKind) -> eyre::Result<WorkspaceSource> {
+        match kind {
+            SourceKind::Workspace { outputs } => WorkspaceSource::hybrid_workspace(path, outputs),
+            SourceKind::Generated => Ok(WorkspaceSource::generated_dir(path)),
+        }
     }
 
-    fn capture(path: PathBuf, outputs: Vec<PathBuf>, state: &Path) -> eyre::Result<Self> {
-        let view = WorkspaceSource::hybrid_package(&path, &outputs);
+    fn workspace(settings: &Settings, state: &Path, session: &Path) -> eyre::Result<Self> {
+        let cached = session.join("workspace.json");
+        if let Ok(bytes) = fs::read(&cached) {
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        let lock = state_lock(&session.join("workspace.lock"))?;
+        lock.lock()?;
+        if let Ok(bytes) = fs::read(&cached) {
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        let outputs = [
+            "CARGO_TARGET_DIR",
+            BUILD_DIR,
+            INTERMEDIATE_DIR,
+            PHYSICAL_TARGET,
+            "CARGO_DYNDRV_STATE",
+        ]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|path| settings.physical_source(Path::new(&path)))
+        .collect();
+        let source = Self::capture(
+            settings.workspace.clone(),
+            SourceKind::Workspace { outputs },
+            state,
+        )?;
+        save(&cached, &source)?;
+        Ok(source)
+    }
+
+    fn capture(path: PathBuf, kind: SourceKind, state: &Path) -> eyre::Result<Self> {
+        let capture_started = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as i128;
+        let racy_threshold = capture_started - 1_000_000_000;
+        let stable = |signature: &[(PathBuf, [i128; 5])]| {
+            signature
+                .iter()
+                .all(|(_, info)| info[3] < racy_threshold && info[4] < racy_threshold)
+        };
+        let view = Self::view(&path, &kind)?;
         let signature = view.signature()?;
-        let key = Backend::digest(&serde_json::to_vec(&(&path, &outputs))?);
+        let key = Backend::digest(&serde_json::to_vec(&(&path, &kind))?);
         let directory = state.join("source-signatures");
         owned_directory(&directory)?;
         let cache = directory.join(key);
         let digest = Backend::digest(&serde_json::to_vec(&signature)?);
-        let expected = if let Ok(bytes) = fs::read(&cache)
+        let expected = if stable(&signature)
+            && let Ok(bytes) = fs::read(&cache)
             && let Ok((cached, expected)) = serde_json::from_slice::<(String, StorePath)>(&bytes)
             && cached == digest
         {
             expected
         } else {
             let expected = store::prepared_nar_path(&view.nar()?);
-            if signature != view.signature()? {
-                bail!("package changed during compilation input capture");
+            let verified = Self::view(&path, &kind)?.signature()?;
+            if signature != verified {
+                bail!("source changed during compilation input capture");
             }
-            save(&cache, &(&digest, &expected))?;
+            if stable(&verified) {
+                save(&cache, &(&digest, &expected))?;
+            }
             expected
         };
         Ok(Self {
             path,
-            outputs,
+            kind,
             expected,
         })
     }
@@ -400,6 +564,11 @@ impl<'a> Rustc<'a> {
         let keep_linker = Backend::links_dependencies(self.args);
         while let Some(arg) = iter.next() {
             match arg.as_bytes() {
+                b"--diagnostic-width" | b"--color" => {
+                    iter.next();
+                }
+                flag if flag.starts_with(b"--diagnostic-width=")
+                    || flag.starts_with(b"--color=") => {}
                 b"--out-dir" => {
                     iter.next();
                     normalized.extend(["--out-dir".into(), DEP_ROOT.into()]);
@@ -455,7 +624,7 @@ impl<'a> Rustc<'a> {
         Ok(normalized)
     }
 
-    fn plan(&self, settings: &Settings, state: &Path) -> eyre::Result<Promotion> {
+    fn plan(&self, settings: &Settings, state: &Path, session: &Path) -> eyre::Result<Promotion> {
         let cwd = std::env::current_dir()?;
         Backend::scratch(&self.package).or_else(|error| {
             if self.package.starts_with("/nix/store") {
@@ -478,36 +647,27 @@ impl<'a> Rustc<'a> {
         let target = PathBuf::from(TARGET);
         let output = CompilerOutput::from_args(&args, &target)?;
         let incremental = incremental::State::from_args(&args, &target, &output)?;
-        let physical = if let Some(input) = settings.package_store_inputs.get(&self.package) {
-            let source = self.package.metadata()?;
-            let input_stat = input.metadata()?;
-            if source.dev() != input_stat.dev() || source.ino() != input_stat.ino() {
-                bail!("vendor binding does not match the immutable package");
-            }
-            input.clone()
-        } else {
-            self.package.canonicalize()?
-        };
         let mut sources = Vec::new();
-        let input = if physical.starts_with("/nix/store") {
-            Backend::store_path(&physical)?;
-            physical
-        } else {
-            let path = settings.physical_source(&self.package);
-            let outputs = [
-                std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
-                std::env::var_os(BUILD_DIR).map(PathBuf::from),
-            ]
-            .into_iter()
-            .flatten()
-            .map(|p| settings.physical_source(&p))
-            .collect();
-            let source = Source::capture(path, outputs, state)?;
-            let input = source.expected.to_absolute_path(&store_dir);
-            sources.push(source);
-            input
-        };
-        let mut trees = BTreeMap::from([(self.package.clone(), input)]);
+        let (destination, input) =
+            if let Some(input) = settings.package_store_inputs.get(&self.package) {
+                let source = self.package.metadata()?;
+                let input_stat = input.metadata()?;
+                if source.dev() != input_stat.dev() || source.ino() != input_stat.ino() {
+                    bail!("vendor binding does not match the immutable package");
+                }
+                Backend::store_path(input)?;
+                (self.package.clone(), input.clone())
+            } else if self.package.starts_with(&settings.logical_workspace) {
+                let source = Source::workspace(settings, state, session)?;
+                let input = source.expected.to_absolute_path(&store_dir);
+                sources.push(source);
+                (settings.logical_workspace.clone(), input)
+            } else {
+                let physical = self.package.canonicalize()?;
+                Backend::store_path(&physical)?;
+                (self.package.clone(), physical)
+            };
+        let mut trees = BTreeMap::from([(destination, input)]);
         if let Some(out) = std::env::var_os("OUT_DIR").map(PathBuf::from) {
             let physical = [
                 (BUILD_DIR, INTERMEDIATE_DIR),
@@ -524,7 +684,7 @@ impl<'a> Rustc<'a> {
             if out.canonicalize()? != out || physical.canonicalize()? != physical {
                 bail!("OUT_DIR must be a real directory in the owned build directory");
             }
-            let source = Source::capture(physical, Vec::new(), state)?;
+            let source = Source::capture(physical, SourceKind::Generated, state)?;
             trees.insert(
                 PathBuf::from(GENERATED_OUT),
                 source.expected.to_absolute_path(&store_dir),
@@ -536,25 +696,68 @@ impl<'a> Rustc<'a> {
             .iter()
             .map(|path| Backend::store_path(path))
             .collect::<eyre::Result<BTreeSet<_>>>()?;
+        let snapshot: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(session.join("environment.json"))?)?;
         let mut environment = Vec::new();
         for (name, value) in std::env::vars_os() {
             let name = name
                 .to_str()
                 .ok_or_else(|| eyre::eyre!("non-UTF8 environment name"))?;
+            let included = settings.included_names.contains(name);
             if settings.omitted_names.contains(name)
-                || settings.omitted_prefixes.iter().any(|prefix| {
-                    name.starts_with(prefix) && !settings.included_names.contains(name)
-                })
-                || OMITTED.contains(&name)
+                || !included
+                    && (OMITTED.contains(&name)
+                        || settings
+                            .omitted_prefixes
+                            .iter()
+                            .any(|prefix| name.starts_with(prefix)))
+                || CARGO_SESSION_ENVIRONMENT.contains(&name)
                 || name.starts_with("CARGO_DYNDRV_")
                 || name.starts_with("SYMBOLICA_LICENSE")
                 || name.ends_with("_RUNNER") && name.starts_with("CARGO_TARGET_")
             {
                 continue;
             }
+            let cargo_compiler = matches!(
+                name,
+                "CARGO_CRATE_NAME"
+                    | "CARGO_BIN_NAME"
+                    | "CARGO_PRIMARY_PACKAGE"
+                    | "CARGO_MANIFEST_LINKS"
+            ) || [
+                "CARGO_PKG_",
+                "CARGO_MANIFEST_",
+                "CARGO_BIN_EXE_",
+                "CARGO_CFG_",
+                "CARGO_FEATURE_",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+            if !cargo_compiler
+                && !matches!(
+                    name,
+                    "OUT_DIR"
+                        | "LD_LIBRARY_PATH"
+                        | "PATH"
+                        | "RUSTC_BOOTSTRAP"
+                        | "SOURCE_DATE_EPOCH"
+                )
+                && !included
+                && snapshot
+                    .get(name)
+                    .is_some_and(|old| *old == Backend::digest(value.as_bytes()))
+            {
+                continue;
+            }
             let mut value = value.into_vec();
             if name == "OUT_DIR" {
                 value = GENERATED_OUT.as_bytes().to_vec();
+            } else if name == "PATH" {
+                value = std::env::join_paths(
+                    std::env::split_paths(OsStr::from_bytes(&value))
+                        .filter(|path| path.starts_with("/nix/store")),
+                )?
+                .into_vec();
             } else if name == "LD_LIBRARY_PATH" {
                 let build = std::env::var_os(BUILD_DIR);
                 let target = std::env::var_os("CARGO_TARGET_DIR");
@@ -642,16 +845,20 @@ impl<'a> Rustc<'a> {
         }
         for input in &artifacts {
             if input.extension() == Some(OsStr::new("d")) {
-                Self::validate_environment_dependencies(&fs::read(input)?)?;
+                self.validate_environment_dependencies(&fs::read(input)?)?;
             }
         }
         let stdout = fs::read(path.join("stdout"))?;
-        let stderr = self.rewrite(&fs::read(path.join("stderr"))?, invocation);
+        let stderr = self.rewrite_stderr(&fs::read(path.join("stderr"))?, invocation)?;
         for input in artifacts {
             let target = self.out.join(input.file_name().unwrap());
             atomic(&target, |temporary| {
                 if input.extension() == Some(OsStr::new("d")) {
-                    fs::write(temporary, self.rewrite(&fs::read(&input)?, invocation))?;
+                    let contents = fs::read(&input)?;
+                    fs::write(
+                        temporary,
+                        dep_info::rewrite(&contents, |path| self.rewrite(path, invocation))?,
+                    )?;
                 } else {
                     fs::copy(&input, temporary)?;
                     fs::set_permissions(
@@ -668,20 +875,75 @@ impl<'a> Rustc<'a> {
         Ok(())
     }
 
-    fn validate_environment_dependencies(dep_info: &[u8]) -> eyre::Result<()> {
+    fn validate_environment_dependencies(&self, dep_info: &[u8]) -> eyre::Result<()> {
         for line in dep_info.split(|b| *b == b'\n') {
-            let Some(dependency) = line.strip_prefix(b"# env-dep:") else {
+            let Some(dep_info::EnvironmentDependency { name, value }) =
+                dep_info::environment(line)?
+            else {
                 continue;
             };
-            let end = dependency.iter().position(|b| *b == b'=');
-            let name = &dependency[..end.unwrap_or(dependency.len())];
-            let actual = std::env::var_os(OsStr::from_bytes(name));
-            let expected = end.map(|end| &dependency[end + 1..]);
-            if actual.as_deref().map(OsStrExt::as_bytes) != expected {
+            let actual = std::env::var_os(OsStr::from_bytes(&name));
+            let actual = match actual.as_deref() {
+                Some(_) if name == b"OUT_DIR" && !self.args.iter().any(|arg| arg == "--test") => {
+                    Some(GENERATED_OUT.as_bytes())
+                }
+                value => value.map(OsStrExt::as_bytes),
+            };
+            if actual != value.as_deref() {
                 bail!("cached compiler result reads a normalized or omitted environment value");
             }
         }
         Ok(())
+    }
+
+    fn can_spool(&self) -> bool {
+        if !self.args.iter().any(|arg| arg == "--test")
+            || std::env::var_os("OUT_DIR").is_none_or(|out| out == GENERATED_OUT)
+        {
+            return true;
+        }
+        // A test binary can use env!("OUT_DIR") at runtime. Its native
+        // dep-info identifies units that cannot use a sandbox-only path.
+        let name = [self.crate_name.as_bytes(), self.extra, b".d"].concat();
+        fs::read(self.out.join(OsStr::from_bytes(&name))).is_ok_and(|bytes| {
+            !bytes
+                .split(|b| *b == b'\n')
+                .any(|line| line.starts_with(b"# env-dep:OUT_DIR="))
+        })
+    }
+
+    fn rewrite_stderr(&self, bytes: &[u8], invocation: &Invocation) -> eyre::Result<Vec<u8>> {
+        fn rewrite_value(value: &mut Value, rewrite: &impl Fn(&[u8]) -> Vec<u8>) {
+            match value {
+                Value::String(text) => {
+                    *text = String::from_utf8_lossy(&rewrite(text.as_bytes())).into_owned()
+                }
+                Value::Object(object) => {
+                    for value in object.values_mut() {
+                        rewrite_value(value, rewrite);
+                    }
+                }
+                Value::Array(array) => {
+                    for value in array {
+                        rewrite_value(value, rewrite);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut output = Vec::new();
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            if let Ok(mut value @ Value::Object(_)) = serde_json::from_slice::<Value>(line) {
+                rewrite_value(&mut value, &|path| self.rewrite(path, invocation));
+                output.extend(serde_json::to_vec(&value)?);
+                if line.ends_with(b"\n") {
+                    output.push(b'\n');
+                }
+            } else {
+                output.extend(self.rewrite(line, invocation));
+            }
+        }
+        Ok(output)
     }
 
     fn rewrite(&self, bytes: &[u8], invocation: &Invocation) -> Vec<u8> {
@@ -779,6 +1041,14 @@ const OMITTED: &[&str] = &[
     "TERM",
     "SHLVL",
     "_",
+    "NIX_REMOTE",
+    "NIX_CONFIG",
+    "NIX_CONF_DIR",
+    "NIX_USER_CONF_FILES",
+    "LD_PRELOAD",
+];
+
+const CARGO_SESSION_ENVIRONMENT: &[&str] = &[
     "CARGO",
     "CARGO_HOME",
     "CARGO_TARGET_DIR",
@@ -790,14 +1060,22 @@ const OMITTED: &[&str] = &[
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_BUILD_RUSTFLAGS",
-    "NIX_REMOTE",
-    "NIX_CONFIG",
-    "NIX_CONF_DIR",
-    "NIX_USER_CONF_FILES",
-    "LD_PRELOAD",
 ];
 
 impl Promotion {
+    const MAX_ATTEMPTS: u8 = 2;
+
+    fn attempts(path: &Path) -> u8 {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(0)
+    }
+
+    fn exhausted(path: &Path) -> bool {
+        Self::attempts(path) >= Self::MAX_ATTEMPTS
+    }
+
     fn recipe(&self) -> eyre::Result<CanonicalDrv> {
         CanonicalDrv::new(&self.invocation, &self.builder, self.inputs.clone())
     }
@@ -855,7 +1133,7 @@ impl Promotion {
             }
         }
         for source in &self.sources {
-            let nar = match source.view().nar() {
+            let nar = match Source::view(&source.path, &source.kind).and_then(|view| view.nar()) {
                 Ok(nar) => nar,
                 Err(error)
                     if error
@@ -871,6 +1149,10 @@ impl Promotion {
             }
             store::add_prepared_nar(&mut daemon, &nar).await?;
         }
+        let expected = recipe
+            .expected_out
+            .clone()
+            .ok_or_else(|| eyre::eyre!("promotion requires an input-addressed output"))?;
         let drv = recipe.register(&mut daemon).await?;
         daemon.add_temp_root(&drv).await?;
         let drv_path = drv.to_absolute_path(&store_dir);
@@ -903,33 +1185,47 @@ impl Promotion {
         let output = result[0]["outputs"]["out"]
             .as_str()
             .ok_or_else(|| eyre::eyre!("Nix did not return a promotion output"))?;
-        Backend::store_path(Path::new(output))
+        let output = Backend::store_path(Path::new(output))?;
+        if output != expected {
+            bail!("Nix realized a different compiler output address");
+        }
+        let status_path =
+            Path::new(output.to_absolute_path(&store_dir).as_os_str()).join("status.json");
+        let status_path = self.real_store.join(status_path.strip_prefix("/")?);
+        if serde_json::from_slice::<i32>(&fs::read(status_path)?)? != 0 {
+            return Err(CompileFailed.into());
+        }
+        Ok(output)
     }
 }
 
 fn lookup(
     settings: &Settings,
-    recipe: &CanonicalDrv,
+    expected: &StorePath,
     positive: &Path,
 ) -> eyre::Result<Option<StorePath>> {
-    if let Ok(body) = fs::read(positive)
-        && let Ok(owner) = serde_json::from_slice::<StorePath>(&body)
-        && fs::metadata(settings.store_file(&owner.to_absolute_path(&StoreDir::default()))?).is_ok()
-    {
-        return Ok(Some(owner));
+    let status = settings
+        .store_file(&expected.to_absolute_path(&StoreDir::default()))?
+        .join("status.json");
+    if fs::metadata(status).is_err() {
+        return Ok(None);
+    }
+    if positive.is_file() {
+        return Ok(Some(expected.clone()));
     }
     #[tokio::main(flavor = "current_thread")]
-    async fn query(socket: &Path, drv: &StorePath) -> eyre::Result<Option<StorePath>> {
-        store::query_output(socket, drv).await
+    async fn verify(socket: &Path, path: &StorePath) -> eyre::Result<bool> {
+        store::verify_output(socket, path).await
     }
-    let owner = query(&settings.socket, &recipe.path)?;
-    if let Some(owner) = &owner
-        && let Some(parent) = positive.parent()
+    if !verify(&settings.socket, expected)? {
+        return Ok(None);
+    }
+    if let Some(parent) = positive.parent()
         && owned_directory(parent).is_ok()
     {
-        let _ = save(positive, owner);
+        let _ = save(positive, &());
     }
-    Ok(owner)
+    Ok(Some(expected.clone()))
 }
 
 pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()> {
@@ -959,31 +1255,39 @@ pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()
         let config =
             std::env::var_os(CONFIG).ok_or_else(|| eyre::eyre!("missing hybrid configuration"))?;
         let settings: Settings = serde_json::from_slice(&fs::read(config)?)?;
-        let promotion = unit.plan(&settings, &state)?;
+        let session =
+            std::env::var_os(SESSION).ok_or_else(|| eyre::eyre!("missing hybrid session"))?;
+        let promotion = unit.plan(&settings, &state, Path::new(&session))?;
         let recipe = promotion.recipe()?;
+        let expected = recipe
+            .expected_out
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("lookup requires an input-addressed output"))?;
         let positive = state
-            .join("realisations")
+            .join("valid-outputs")
             .join(promotion.transport_key())
             .join(recipe.path.to_base_path());
         let deliver = |owner: &StorePath| {
             let result = settings.store_file(&owner.to_absolute_path(&StoreDir::default()))?;
             unit.deliver(&result, owner, &promotion.invocation)
         };
-        if let Ok(Some(owner)) = lookup(&settings, &recipe, &positive) {
-            if deliver(&owner).is_ok() {
-                return Ok(None);
-            }
-            let _ = fs::remove_file(positive);
+        if let Some(owner) = lookup(&settings, expected, &positive)? {
+            // Failed validation falls back to native without requeueing the
+            // same incompatible result.
+            deliver(&owner)?;
+            return Ok(None);
         } else if std::env::var_os(SYNCHRONOUS).is_some() {
             #[tokio::main(flavor = "current_thread")]
             async fn build(promotion: &Promotion, roots: &Path) -> eyre::Result<StorePath> {
                 promotion.build(roots).await
             }
+            let lock = state_lock(&state.join("promote.lock"))?;
+            lock.lock_shared()?;
             let owner = build(&promotion, &promotion.roots(&state)?)?;
             deliver(&owner)?;
             return Ok(None);
         }
-        Ok(Some((state, recipe.path, promotion)))
+        Ok(Some((state, recipe.path, promotion, unit)))
     })();
     if matches!(attempt, Ok(None)) {
         return Ok(());
@@ -998,15 +1302,84 @@ pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()
     let status = native.status()?;
     if status.success() {
         Rustc::mark_local(args);
-        if let Ok(Some((state, key, promotion))) = attempt {
+        if let Ok(Some((state, key, promotion, unit))) = attempt {
             let spool = state.join("spool");
-            if owned_directory(&spool).is_ok() {
-                let transport = promotion.transport_key();
-                let _ = save(&spool.join(format!("{transport}-{key}.json")), &promotion);
+            let name = format!("{}-{key}.json", promotion.transport_key());
+            if !Promotion::exhausted(&state.join("failed-promotions").join(&name))
+                && unit.can_spool()
+                && owned_directory(&spool).is_ok()
+            {
+                let _ = save(&spool.join(name), &promotion);
             }
         }
     }
     super::super::Session::exit(status)
+}
+
+fn prune(state: &Path) -> eyre::Result<()> {
+    const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    const MAX_RECORDS: usize = 8192;
+
+    fn collect(directory: &Path, records: &mut Vec<(SystemTime, PathBuf)>) -> io::Result<()> {
+        match directory.symlink_metadata() {
+            Ok(info) if info.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("promotion state is not a directory")),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.path().extension() == Some(OsStr::new("tmp")) {
+                continue;
+            }
+            let info = match entry.path().symlink_metadata() {
+                Ok(info) => info,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if info.is_dir() {
+                collect(&entry.path(), records)?;
+            } else {
+                records.push((info.modified()?, entry.path()));
+            }
+        }
+        Ok(())
+    }
+
+    let now = SystemTime::now();
+    for name in [
+        "promotion-roots",
+        "valid-outputs",
+        "source-signatures",
+        "failed-promotions",
+        "spool",
+    ] {
+        let mut records = Vec::new();
+        collect(&state.join(name), &mut records)?;
+        records.sort_unstable_by(|a, b| b.cmp(a));
+        for (index, (modified, path)) in records.into_iter().enumerate() {
+            if index >= MAX_RECORDS || now.duration_since(modified).is_ok_and(|age| age >= MAX_AGE)
+            {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::stock_cargo) fn prune_state() -> eyre::Result<()> {
+    let state = state()?;
+    if !state.exists() {
+        return Ok(());
+    }
+    owned_directory(&state)?;
+    let lock = state_lock(&state.join("promote.lock"))?;
+    lock.lock()?;
+    prune(&state)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1018,63 +1391,81 @@ pub(in crate::stock_cargo) async fn promote(arguments: &[OsString]) -> eyre::Res
     owned_directory(&state)?;
     let spool = state.join("spool");
     owned_directory(&spool)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
-        .open(state.join("promote.lock"))?;
+    let lock = state_lock(&state.join("promote.lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(()),
         Err(error) => return Err(error.into()),
     }
+    prune(&state)?;
     // SAFETY: only the standalone promoter's scheduling priority is changed.
     unsafe { libc::nice(19) };
+    let failures = state.join("failed-promotions");
+    owned_directory(&failures)?;
     let mut failed = 0;
-    let mut records = Vec::new();
+    let mut records = BTreeMap::new();
     for entry in fs::read_dir(spool)? {
         let entry = entry?;
+        let path = entry.path();
         if entry.file_type()?.is_file()
             && matches!(
-                entry.path().extension().and_then(OsStr::to_str),
+                path.extension().and_then(OsStr::to_str),
                 Some("json" | "pending")
             )
         {
-            records.push(entry.path());
-        }
-    }
-    // A new record supersedes a pending retry. Moving it off the producer's
-    // pathname also lets wrappers queue it again while this build is running.
-    records.sort_by_key(|path| path.extension() != Some(OsStr::new("json")));
-    for queued in records {
-        let path = queued.with_extension("pending");
-        if queued != path {
-            fs::rename(queued, &path)?;
-        } else if !path.is_file() {
-            continue;
-        }
-        let result = async {
-            let promotion: Promotion = serde_json::from_slice(&fs::read(&path)?)?;
-            promotion.build(&promotion.roots(&state)?).await
-        }
-        .await;
-        match result {
-            Ok(_) => fs::remove_file(path)?,
-            Err(error) if error.is::<ChangedSource>() => fs::remove_file(path)?,
-            Err(error) => {
-                failed += 1;
-                eprintln!(
-                    "promotion {}: {error}",
-                    path.file_name().unwrap().to_string_lossy()
-                );
+            // A fresh submission supersedes a pending retry, but is still
+            // subject to the same attempt limit.
+            let pending = path.with_extension("pending");
+            if path == pending {
+                records.entry(pending).or_insert(path);
+            } else {
+                records.insert(pending, path);
             }
         }
     }
+    for (path, queued) in records {
+        let failure = failures
+            .join(path.file_name().expect("spool record has a filename"))
+            .with_extension("json");
+        if queued != path {
+            fs::rename(queued, &path)?;
+        }
+        if Promotion::exhausted(&failure) {
+            fs::remove_file(&path)?;
+            continue;
+        }
+        let (result, invalid_record) = match serde_json::from_slice::<Promotion>(&fs::read(&path)?)
+        {
+            Ok(promotion) => (
+                async { promotion.build(&promotion.roots(&state)?).await }.await,
+                false,
+            ),
+            Err(error) => (Err(error.into()), true),
+        };
+        match result {
+            Ok(_) => {
+                fs::remove_file(&path)?;
+                let _ = fs::remove_file(failure);
+            }
+            Err(error) if error.is::<ChangedSource>() => fs::remove_file(&path)?,
+            Err(error) => {
+                failed += 1;
+                let attempts = if invalid_record || error.is::<CompileFailed>() {
+                    Promotion::MAX_ATTEMPTS
+                } else {
+                    Promotion::attempts(&failure) + 1
+                };
+                save(&failure, &attempts)?;
+                if attempts >= Promotion::MAX_ATTEMPTS {
+                    fs::remove_file(&path)?;
+                }
+                eprintln!("promotion {}: {error}", path.display());
+            }
+        }
+    }
+    prune(&state)?;
     if failed != 0 {
-        bail!("{failed} promotion record(s) remain");
+        bail!("{failed} promotion record(s) failed");
     }
     Ok(())
 }
@@ -1082,6 +1473,76 @@ pub(in crate::stock_cargo) async fn promote(arguments: &[OsString]) -> eyre::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temporary() -> SessionDirectory {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("dyndrv-test-{}-{unique}", process::id()));
+        fs::create_dir(&path).unwrap();
+        SessionDirectory(path)
+    }
+
+    #[test]
+    fn lookup_ignores_unrelated_positive_cache_payload() {
+        let temporary = temporary();
+        let root = &temporary.0;
+        let real_store = root.join("store-root");
+        let settings = Settings {
+            socket: root.join("nonexistent.sock"),
+            real_store: real_store.clone(),
+            nix: "nix".into(),
+            workspace: root.clone(),
+            logical_workspace: "/build/ws".into(),
+            inputs: BTreeSet::new(),
+            package_store_inputs: BTreeMap::new(),
+            omitted_names: BTreeSet::new(),
+            omitted_prefixes: Vec::new(),
+            included_names: BTreeSet::new(),
+        };
+        let expected = store::prepared_nar_path(b"expected");
+        let unrelated = store::prepared_nar_path(b"unrelated");
+        let path =
+            |identity: &StorePath| real_store.join("nix/store").join(identity.to_base_path());
+        fs::create_dir_all(path(&unrelated)).unwrap();
+        fs::write(path(&unrelated).join("status.json"), b"0").unwrap();
+        let marker = root.join("positive");
+        save(&marker, &unrelated).unwrap();
+        assert!(lookup(&settings, &expected, &marker).unwrap().is_none());
+        fs::create_dir_all(path(&expected)).unwrap();
+        fs::write(path(&expected).join("status.json"), b"0").unwrap();
+        assert_eq!(
+            lookup(&settings, &expected, &marker).unwrap(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn recent_signatures_are_never_reused_or_persisted() {
+        let temporary = temporary();
+        let root = &temporary.0;
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file"), b"new").unwrap();
+        let kind = SourceKind::Generated;
+        let view = Source::view(&source, &kind).unwrap();
+        let digest = Backend::digest(&serde_json::to_vec(&view.signature().unwrap()).unwrap());
+        let key = Backend::digest(&serde_json::to_vec(&(&source, &kind)).unwrap());
+        let directory = root.join("source-signatures");
+        owned_directory(&directory).unwrap();
+        let cache = directory.join(key);
+        let wrong = store::prepared_nar_path(b"old");
+        save(&cache, &(&digest, &wrong)).unwrap();
+        let old_cache = fs::read(&cache).unwrap();
+        let capture = Source::capture(source, kind, root).unwrap();
+        assert_ne!(capture.expected, wrong);
+        assert_eq!(
+            capture.expected,
+            store::prepared_nar_path(&view.nar().unwrap())
+        );
+        assert_eq!(fs::read(cache).unwrap(), old_cache);
+    }
 
     fn arguments(
         crate_type: &str,
@@ -1093,6 +1554,8 @@ mod tests {
             "--crate-type".into(),
             crate_type.into(),
             "--emit=dep-info,metadata,link".into(),
+            "--error-format=json".into(),
+            "--json=artifacts".into(),
             "--out-dir".into(),
             format!("{directory}/deps").into(),
             "-L".into(),
@@ -1105,6 +1568,19 @@ mod tests {
             "link-arg=-v".into(),
         ]
         .into();
+        if directory == "/tmp/a" {
+            args.extend([
+                "--diagnostic-width=137".into(),
+                "--color".into(),
+                "auto".into(),
+            ]);
+        } else {
+            args.extend([
+                "--diagnostic-width".into(),
+                "80".into(),
+                "--color=never".into(),
+            ]);
+        }
         if incremental {
             args.extend([
                 "-C".into(),
@@ -1127,6 +1603,8 @@ mod tests {
     #[test]
     fn canonical_arguments_preserve_incremental_mode_and_linking_inputs() {
         let library = arguments("rlib", "/tmp/a", true, "gcc");
+        assert!(library.iter().any(|arg| arg == "--error-format=json"));
+        assert!(library.iter().any(|arg| arg == "--json=artifacts"));
         assert_eq!(library, arguments("rlib", "/tmp/b", true, "clang"));
         assert_ne!(library, arguments("rlib", "/tmp/a", false, "gcc"));
         for kind in ["bin", "proc-macro", "dylib", "cdylib"] {

@@ -326,10 +326,18 @@ impl Session {
 /// Dispatch before UTF-8 CLI parsing: compiler arguments may contain native bytes.
 pub(crate) fn dispatch(arguments: &[OsString]) -> Option<eyre::Result<()>> {
     let executable = Path::new(arguments.first()?);
-    if executable.file_name() == Some(OsStr::new(hybrid::WRAPPER)) {
+    if executable
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            name.strip_prefix(hybrid::WRAPPER)
+                .is_some_and(|suffix| suffix.starts_with('-'))
+        })
+    {
         return Some(hybrid::wrapper(&arguments[1..]));
     }
     match arguments.get(1).and_then(|arg| arg.to_str()) {
+        Some("hybrid-prune") if arguments.len() == 2 => return Some(hybrid::prune_state()),
         Some("promote") => return Some(hybrid::promote(&arguments[2..])),
         Some("hybrid-clean") => return Some(launcher::clean(&arguments[2..])),
         Some("hybrid-cargo") => return Some(launcher::run(&arguments[2..], false)),
