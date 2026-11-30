@@ -1,16 +1,17 @@
 //! Establish stable source paths without staging the working tree.
 use super::{Session, hybrid};
-use crate::source::resolve_target_directory;
+use crate::source::{CARGO_CONFIG_NAMES, cargo_config_has_environment, resolve_target_directory};
 use color_eyre::eyre::{self, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io,
     os::fd::AsRawFd,
     os::unix::{
+        ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
         process::CommandExt,
     },
@@ -332,6 +333,53 @@ pub(super) fn clean(arguments: &[OsString]) -> eyre::Result<()> {
     hybrid::prune_state()
 }
 
+fn cargo_config_allows_hybrid(
+    settings: &hybrid::Settings,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    args: &[OsString],
+) -> io::Result<bool> {
+    let cargo_home = environment
+        .get(OsStr::new("CARGO_HOME"))
+        .map(|path| cwd.join(path))
+        .or_else(|| env::home_dir().map(|home| home.join(".cargo")));
+    let directories = cargo_home.into_iter().chain(
+        cwd.ancestors()
+            .chain(settings.workspace().ancestors())
+            .map(|root| root.join(".cargo")),
+    );
+    for directory in directories {
+        for name in CARGO_CONFIG_NAMES {
+            match fs::read(directory.join(name)) {
+                Ok(bytes) if cargo_config_has_environment(&bytes)? => return Ok(false),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let mut args = args.iter();
+    while let Some(arg) = args.next().filter(|arg| *arg != "--") {
+        let config = if arg == "--config" {
+            args.next().map(|value| value.as_os_str().as_bytes())
+        } else {
+            arg.as_os_str().as_bytes().strip_prefix(b"--config=")
+        };
+        if let Some(config) = config {
+            let path = cwd.join(OsStr::from_bytes(config));
+            let bytes = if path.is_file() {
+                fs::read(path)?
+            } else {
+                config.to_vec()
+            };
+            if cargo_config_has_environment(&bytes)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()> {
     let [flag, config, rest @ ..] = arguments else {
         bail!("usage: cargo-dyndrv hybrid-cargo --config FILE [--layout FILE] -- COMMAND ARGS");
@@ -360,51 +408,59 @@ pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()>
     let settings: hybrid::Settings = serde_json::from_slice(&fs::read(&config)?)?;
     let environment = settings.environment();
     let mut command = Command::new(program);
-    command.args(args);
-    let session = hybrid::Settings::apply(&mut command, &config, &hybrid::state()?, &environment)?;
-    if synchronous {
-        command.env(hybrid::SYNCHRONOUS, "1");
-    } else {
-        command.env_remove(hybrid::SYNCHRONOUS);
-    }
-    let locks = if let Some(layout) = layout {
+    command.args(args).env_clear().envs(&environment);
+    let state = hybrid::state()?;
+    let (cwd, outputs, locks, mounted) = if let Some(layout) = layout {
         let (build, physical_build, locks) = layout.mount(&environment)?;
         let target = layout.physical_target();
-        let outputs = [
+        let cwd = layout.logical.join("ws");
+        let outputs = vec![
             Layout::lock_path(&target),
             Layout::lock_path(&physical_build),
             target.clone(),
             physical_build.clone(),
-            hybrid::state()?,
+            state.clone(),
         ];
-        settings.workspace_files(&session, &mut command, &outputs, true)?;
         command
-            .current_dir(layout.logical.join("ws"))
+            .current_dir(&cwd)
             .env("CARGO_TARGET_DIR", layout.logical.join("target"))
             .env(hybrid::BUILD_DIR, build.build_directory)
             .env(hybrid::INTERMEDIATE_DIR, physical_build)
             .env(hybrid::PHYSICAL_TARGET, target);
-        locks
+        (cwd, outputs, locks, true)
     } else {
+        let cwd = env::current_dir()?;
         let target = env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
         let target = resolve_target_directory(&std::path::absolute(target)?)?;
         command
             .env("CARGO_TARGET_DIR", &target)
             .env(hybrid::PHYSICAL_TARGET, &target);
-        let mut outputs = vec![target.clone(), hybrid::state()?];
+        let mut outputs = vec![target.clone(), state.clone()];
         let cargo = Path::new(program);
         if cargo.file_name().is_some_and(|name| name == "cargo")
-            && let Ok(metadata) =
-                Workspace::discover(cargo, &env::current_dir()?, &target, None, &environment)
+            && let Ok(metadata) = Workspace::discover(cargo, &cwd, &target, None, &environment)
         {
             command
                 .env(hybrid::BUILD_DIR, &metadata.build_directory)
                 .env(hybrid::INTERMEDIATE_DIR, &metadata.build_directory);
             outputs.push(metadata.build_directory);
         }
-        settings.workspace_files(&session, &mut command, &outputs, false)?;
-        Vec::new()
+        (cwd, outputs, Vec::new(), false)
     };
+    let session =
+        if cargo_config_allows_hybrid(&settings, &cwd, &environment, args).unwrap_or(false) {
+            let session = hybrid::Settings::apply(&mut command, &config, &state)?;
+            if synchronous {
+                command.env(hybrid::SYNCHRONOUS, "1");
+            } else {
+                command.env_remove(hybrid::SYNCHRONOUS);
+            }
+            settings.workspace_files(&session, &mut command, &outputs, mounted);
+            Some(session)
+        } else {
+            hybrid::trace("Cargo configuration requires native compilation");
+            None
+        };
     if !locks.is_empty() {
         let descriptors: Vec<_> = locks.iter().map(AsRawFd::as_raw_fd).collect();
         // A surviving Cargo process must keep the locks if the launcher is

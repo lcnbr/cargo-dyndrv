@@ -1,5 +1,10 @@
 //! Rustc dep-info has separate escaping rules for paths and environment values.
 use color_eyre::eyre::{self, bail};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use syn::LitStr;
 
 const ENV: &[u8] = b"# env-dep:";
 
@@ -68,6 +73,103 @@ fn paths(mut input: &[u8]) -> Vec<Vec<u8>> {
     paths
 }
 
+fn prerequisites(contents: &[u8]) -> impl Iterator<Item = &[u8]> {
+    contents
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.starts_with(b"#") && !line.windows(2).any(|pair| pair == b": "))
+        .filter_map(|line| line.strip_suffix(b":"))
+}
+
+pub(super) fn out_dir_is_include_only(
+    contents: &[u8],
+    resolve: impl Fn(&Path) -> eyre::Result<String>,
+) -> eyre::Result<bool> {
+    let mut found = false;
+    for file in prerequisites(contents).flat_map(paths) {
+        let file = Path::new(OsStr::from_bytes(&file));
+        if file.extension() == Some(OsStr::new("rs")) {
+            let source = resolve(file)?;
+            let tokens = source
+                .parse::<TokenStream>()
+                .map_err(|_| eyre::eyre!("could not tokenize rustc source input"))?;
+            inspect_out_dir(tokens, &mut found)?;
+        }
+    }
+    Ok(found)
+}
+
+fn inspect_out_dir(tokens: TokenStream, found: &mut bool) -> eyre::Result<()> {
+    fn call(tokens: &[TokenTree], names: &[&str]) -> Option<TokenStream> {
+        let [
+            TokenTree::Ident(name),
+            TokenTree::Punct(bang),
+            TokenTree::Group(args),
+        ] = tokens
+        else {
+            return None;
+        };
+        (names.iter().any(|expected| name == expected)
+            && bang.as_char() == '!'
+            && args.delimiter() == Delimiter::Parenthesis)
+            .then(|| args.stream())
+    }
+
+    fn string(token: &TokenTree) -> Option<String> {
+        if let TokenTree::Literal(literal) = token {
+            return syn::parse2::<LitStr>(TokenTree::Literal(literal.clone()).into())
+                .ok()
+                .map(|text| text.value());
+        }
+        None
+    }
+
+    fn include(tokens: &[TokenTree]) -> bool {
+        let Some(args) = call(tokens, &["include", "include_str", "include_bytes"]) else {
+            return false;
+        };
+        let Some(concat) = call(&args.into_iter().collect::<Vec<_>>(), &["concat"]) else {
+            return false;
+        };
+        let concat: Vec<_> = concat.into_iter().collect();
+        let [env @ .., TokenTree::Punct(comma), suffix] = concat.as_slice() else {
+            return false;
+        };
+        if comma.as_char() != ',' || string(suffix).is_none_or(|text| text.contains("OUT_DIR")) {
+            return false;
+        }
+        let Some(env) = call(env, &["env"]) else {
+            return false;
+        };
+        let env: Vec<_> = env.into_iter().collect();
+        matches!(env.as_slice(), [name] if string(name).as_deref() == Some("OUT_DIR"))
+    }
+
+    let tokens: Vec<_> = tokens.into_iter().collect();
+    let mut rest = tokens.as_slice();
+    while let [token, tail @ ..] = rest {
+        if rest.get(..3).is_some_and(include) {
+            *found = true;
+            rest = &rest[3..];
+            continue;
+        }
+        match token {
+            TokenTree::Group(group) => inspect_out_dir(group.stream(), found)?,
+            TokenTree::Ident(name) if name == "OUT_DIR" || name == "r#OUT_DIR" => {
+                bail!("OUT_DIR appears outside a supported include call");
+            }
+            TokenTree::Literal(literal)
+                if literal.to_string().contains("OUT_DIR")
+                    || string(token).is_some_and(|text| text.contains("OUT_DIR")) =>
+            {
+                bail!("OUT_DIR appears outside a supported include call");
+            }
+            _ => {}
+        }
+        rest = tail;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Dialect {
     Cargo,
@@ -109,11 +211,7 @@ pub(super) fn rewrite(contents: &[u8], path: impl Fn(&[u8]) -> Vec<u8>) -> eyre:
     // Rustc emits a phony rule for every prerequisite, in the same order.
     // The phony rule ends at a colon, so a literal trailing backslash is
     // distinguishable from a space escape even when the main rule is ambiguous.
-    let prerequisites: Vec<_> = contents
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.starts_with(b"#") && !line.windows(2).any(|pair| pair == b": "))
-        .filter_map(|line| line.strip_suffix(b":"))
-        .collect();
+    let prerequisites: Vec<_> = prerequisites(contents).collect();
     let raw_prerequisites = prerequisites.join(&b' ');
     for line in contents.split_inclusive(|b| *b == b'\n') {
         let body = line.strip_suffix(b"\n").unwrap_or(line);
@@ -197,6 +295,48 @@ pub(super) fn rewrite(contents: &[u8], path: impl Fn(&[u8]) -> Vec<u8>) -> eyre:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_dir_dep_info_requires_only_literal_include_calls() {
+        let deps = b"crate.d: src.rs /generated/source\\ file.rs\n\nsrc.rs:\n/generated/source\\ file.rs:\n# env-dep:OUT_DIR=/generated\n";
+        let valid = r#"include!(concat!(env!("OUT_DIR"), "/source file.rs"));"#;
+        for generated in [
+            r#"const N: usize = env!("OUT_DIR").len();"#,
+            r#"const P: Option<&str> = option_env!(r"OUT_DIR");"#,
+            r#"const P: &str = env!("OUT_\x44IR");"#,
+            r#"other!(env!("OUT_DIR"));"#,
+        ] {
+            assert!(
+                out_dir_is_include_only(deps, |path| {
+                    Ok(if path == Path::new("src.rs") {
+                        valid
+                    } else {
+                        generated
+                    }
+                    .into())
+                })
+                .is_err(),
+                "{generated}"
+            );
+        }
+        assert!(
+            out_dir_is_include_only(deps, |path| {
+                Ok(if path == Path::new("src.rs") {
+                    valid
+                } else {
+                    "fn generated() {}"
+                }
+                .into())
+            })
+            .unwrap()
+        );
+        assert!(
+            !out_dir_is_include_only(deps, |_| {
+                Ok(format!("// {valid}\nproc_macro_generated_env!();"))
+            })
+            .unwrap()
+        );
+    }
 
     #[test]
     fn literal_trailing_backslash_does_not_merge_prerequisites_or_hide_the_make_rule() {

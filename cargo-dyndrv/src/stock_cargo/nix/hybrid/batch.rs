@@ -1,7 +1,7 @@
 //! Register queued compiler units, then hand the dependency graph to Nix.
 use super::{
-    Backend, CanonicalDrv, ChangedSource, CompileFailed, IntoBytes, Promotion, Source,
-    owned_directory, safe_artifacts, save, state, state_lock,
+    Backend, CanonicalDrv, ChangedSource, CompileFailed, IntoBytes, ProducerReceipt, Promotion,
+    Source, owned_directory, safe_artifacts, save, state, state_lock,
 };
 use crate::store;
 use color_eyre::eyre::{self, bail};
@@ -297,6 +297,7 @@ fn prune(state: &Path) -> eyre::Result<()> {
         "source-signatures",
         "failed-promotions",
         "spool",
+        "confirmed-producers",
     ] {
         let mut records = Vec::new();
         collect(&state.join(name), &mut records)?;
@@ -547,6 +548,7 @@ async fn promote_batch(
                 continue;
             }
             let result = async {
+                ProducerReceipt::validate_all(&promotion.provisional_producers, state)?;
                 for (owner, identity) in &promotion.dependency_drvs {
                     if !reusable.contains(owner) {
                         daemon.add_temp_root(owner).await?;

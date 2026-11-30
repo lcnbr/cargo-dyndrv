@@ -87,7 +87,7 @@ impl Mounts {
         let upper = state.join("upper");
         fs::create_dir(&upper)?;
         Materializer::prepare_upper(source, destination, &upper, writable)?;
-        mount_overlay(source, destination, &state)
+        mount_overlay(source, destination, &state, None)
     }
 
     pub(super) fn empty_directory(&mut self, destination: &Path) -> io::Result<()> {
@@ -107,25 +107,31 @@ impl Mounts {
     }
 }
 
-pub fn mount_overlay(source: &Path, destination: &Path, state: &Path) -> io::Result<()> {
+pub fn mount_overlay(
+    source: &Path,
+    destination: &Path,
+    state: &Path,
+    mask: Option<&Path>,
+) -> io::Result<()> {
     let upper = state.join("upper");
     let work = state.join("work");
     fs::create_dir_all(&upper)?;
     fs::create_dir(&work)?;
     // mount(2)'s option list uses commas and colons as delimiters. Reject
     // ambiguous paths instead of allowing them to select another input.
-    let mut options = Vec::new();
-    for (prefix, path) in [
-        (b"lowerdir=".as_slice(), source),
-        (b",upperdir=", &upper),
-        (b",workdir=", &work),
-    ] {
+    let mut options = b"lowerdir=".to_vec();
+    let layers = mask.into_iter().map(|path| (path, b":".as_slice())).chain([
+        (source, b",upperdir=".as_slice()),
+        (&upper, b",workdir="),
+        (&work, b""),
+    ]);
+    for (path, suffix) in layers {
         let bytes = path.as_os_str().as_bytes();
         if bytes.iter().any(|b| matches!(b, b',' | b':' | b'\\' | 0)) {
             return Err(io::Error::other("unsupported overlay path delimiter"));
         }
-        options.extend_from_slice(prefix);
         options.extend_from_slice(bytes);
+        options.extend_from_slice(suffix);
     }
     options.extend_from_slice(b",userxattr");
     let options = CString::new(options)?;

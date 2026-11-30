@@ -98,17 +98,31 @@ sibling assets and tracked dotfiles. The launcher lists those files once per
 Cargo invocation and the wrapper checks their signatures before each workspace
 compile. For clean tracked workspaces, a private overlay gives native rustc the
 same filtered tree as the sandbox and leaves Cargo and runtime programs with the
-working tree. Unignored additions keep workspace crates native until tracked or
-ignored. Non-VCS source capture requires `allow_untracked_workspace` in
-the hybrid settings. Tracked file contents are archived verbatim.
+working tree. Unignored additions, tracked symlinks, or an unavailable
+tracked view keep workspace crates native. Non-VCS source capture requires
+`allow_untracked_workspace` in the hybrid settings. Jujutsu commands that
+snapshot the working copy add new non-ignored files to `@`, where they are
+tracked and eligible for archiving. Ignore sensitive paths before snapshotting. To remove a file that
+is already tracked, restore or abandon the change that added it.
 
-Promotion takes build-script environment bindings from Cargo's recorded
-`rustc-env` output. Compiler units whose dep-info records an omitted environment
-value stay local. Promoted artifacts containing the sandbox `OUT_DIR` path are
-rejected before delivery.
+An active Cargo configuration with `[env]` entries uses native compilation
+for the whole command. Cargo config includes also use native compilation
+because included files can supply environment bindings. Source capture rejects
+tracked `.cargo/config` and `.cargo/config.toml` files with environment
+bindings or includes, including configs below the workspace root.
+
+Build scripts are trusted code. Values they emit via `cargo:rustc-env=` become
+part of the promoted derivation, except bindings named `SYMBOLICA_LICENSE*` or
+`CARGO_DYNDRV_*`. Files they write into `OUT_DIR` become part of the generated
+source archive. Compiler units whose dep-info records an omitted environment
+value stay local. Units that read `OUT_DIR` can use it as part of an
+`include!`, `include_str!`, or `include_bytes!` path. Promoted artifacts
+containing the sandbox `OUT_DIR` path are rejected before delivery.
 
 Hybrid builds accept Cargo's `--target-dir` for final outputs. The worker uses
-the exported Cargo build-dir template for split intermediates. The sandbox
+the exported Cargo build-dir template for split intermediates. Workspace
+units that need compiler outputs or dependency paths beneath the tracked
+workspace view run against the real workspace and stay local. The sandbox
 starts with an empty incremental directory. Promotion, clean, and private-store
 GC prune roots and cache records after seven days or at the retention limit.
 A delivered hit renews the corresponding roots.

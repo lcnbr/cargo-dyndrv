@@ -3,9 +3,9 @@ use cargo_metadata::camino::Utf8Path;
 use color_eyre::eyre::{self, Context};
 use nix_nar::{FileSystem, FileSystemMetadata, NativeFileSystem};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
-use std::ffi::CString;
 use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::ffi::{CStr, CString};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(target_os = "linux")]
@@ -19,6 +19,20 @@ use std::{
 };
 
 pub const LOGICAL_ROOT: &str = "/build/source";
+
+pub(crate) const CARGO_CONFIG_NAMES: [&str; 2] = ["config", "config.toml"];
+
+pub(crate) fn cargo_config_has_environment(bytes: &[u8]) -> io::Result<bool> {
+    let config = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .ok_or_else(|| io::Error::other("could not parse Cargo configuration"))?;
+    // Included configs may supply environment bindings too.
+    Ok(config.contains_key("include")
+        || config
+            .get("env")
+            .is_some_and(|env| !env.as_table().is_some_and(toml::Table::is_empty)))
+}
 
 pub struct WorkspaceSource {
     pub root: PathBuf,
@@ -307,7 +321,7 @@ impl WorkspaceFiles {
             _ => return Ok(None),
         };
         let tracked: BTreeSet<_> = Self::paths(&tracked).collect();
-        let clean = others.is_some_and(|others| {
+        let mut clean = others.is_some_and(|others| {
             Self::paths(&others).all(|path| excluded(path) || tracked.contains(path))
         });
         let mut files = TrackedFiles::new();
@@ -332,6 +346,10 @@ impl WorkspaceFiles {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => break,
                         Err(error) => return Err(error.into()),
                     };
+                    if info.file_type().is_symlink() {
+                        clean = false;
+                        break;
+                    }
                     if is_directory && info.is_dir() {
                         directories.insert(child.clone(), Self::times(&info));
                     } else if is_directory || !info.is_file() {
@@ -429,24 +447,53 @@ impl WorkspaceFiles {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn mask(&self, overlay: &Path, relative: &Path) -> io::Result<()> {
-        let tracked = self.tracked.as_ref().expect("mask requires tracked files");
-        for entry in fs::read_dir(overlay.join(relative))? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            let name = entry.file_name();
-            if name.to_str().is_some_and(|name| {
-                tracked
-                    .get(relative)
-                    .is_some_and(|names| names.contains(name))
-            }) {
-                if kind.is_dir() {
-                    self.mask(overlay, &relative.join(name))?;
-                }
-            } else if kind.is_dir() {
-                fs::remove_dir_all(entry.path())?;
+    pub(crate) fn prepare_mask(&self, lower: &Path, mask: &Path) -> io::Result<()> {
+        fn attribute(path: &Path, name: &CStr, value: &[u8]) -> io::Result<()> {
+            let path = CString::new(path.as_os_str().as_bytes())?;
+            // SAFETY: both paths are NUL terminated and value is live for its stated length.
+            if unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            } == 0
+            {
+                Ok(())
             } else {
-                fs::remove_file(entry.path())?;
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        fs::create_dir(mask)?;
+        let tracked = self.tracked.as_ref().expect("mask requires tracked files");
+        // Even an empty tracked listing must hide all entries in the root.
+        let empty = BTreeSet::new();
+        let root = PathBuf::new();
+        let directories = tracked
+            .iter()
+            .chain((!tracked.contains_key(&root)).then_some((&root, &empty)));
+        for (relative, names) in directories {
+            let directory = mask.join(relative);
+            fs::create_dir_all(&directory)?;
+            // A missing or replaced directory invalidates the view.
+            let path = lower.join(relative);
+            if !path.symlink_metadata()?.is_dir() {
+                return Err(io::Error::other("expected a tracked directory"));
+            }
+            attribute(&directory, c"user.overlay.opaque", b"x")?;
+            for entry in fs::read_dir(path)? {
+                let name = entry?.file_name();
+                if !name.to_str().is_some_and(|name| names.contains(name)) {
+                    let whiteout = directory.join(name);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&whiteout)?;
+                    attribute(&whiteout, c"user.overlay.whiteout", b"")?;
+                }
             }
         }
         Ok(())
@@ -613,7 +660,7 @@ impl WorkspaceSource {
 // Use the NAR encoder's filesystem view, so filtering requires no intermediate
 // source copy and never walks or reads the mutable target payload.
 impl FileSystem for &WorkspaceSource {
-    type File = fs::File;
+    type File = Box<dyn io::Read>;
 
     fn metadata(&self, path: &Utf8Path) -> io::Result<FileSystemMetadata> {
         let placeholder = self
@@ -686,6 +733,28 @@ impl FileSystem for &WorkspaceSource {
     }
 
     fn open(&self, path: &Utf8Path) -> io::Result<Self::File> {
+        let file = self.open_input(path)?;
+        if path.parent().and_then(Utf8Path::file_name) == Some(".cargo")
+            && path
+                .file_name()
+                .is_some_and(|name| CARGO_CONFIG_NAMES.contains(&name))
+        {
+            // Validate exactly the bytes the encoder will read.
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(&mut &file, &mut bytes)?;
+            if cargo_config_has_environment(&bytes)? {
+                return Err(io::Error::other(
+                    "Cargo configuration with environment bindings or includes cannot be archived",
+                ));
+            }
+            return Ok(Box::new(io::Cursor::new(bytes)));
+        }
+        Ok(Box::new(file))
+    }
+}
+
+impl WorkspaceSource {
+    fn open_input(&self, path: &Utf8Path) -> io::Result<fs::File> {
         #[cfg(target_os = "linux")]
         if let Some(root) = &self.hybrid_root {
             let relative = path
@@ -757,6 +826,44 @@ pub(crate) fn resolve_target_directory(path: &Path) -> eyre::Result<PathBuf> {
 mod tests {
     use super::*;
     use std::{fs, time::SystemTime};
+    #[test]
+    fn archive_rejects_nested_tracked_cargo_environment() {
+        let root = std::env::temp_dir().join(format!(
+            "dyndrv-config-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let directory = root.join("member/.cargo");
+        fs::create_dir_all(&directory).unwrap();
+        for name in CARGO_CONFIG_NAMES {
+            let path = directory.join(name);
+            fs::write(&path, "[env]\n").unwrap();
+            let files = WorkspaceFiles {
+                tracked: Some(BTreeMap::from([
+                    (PathBuf::new(), BTreeSet::from(["member".into()])),
+                    ("member".into(), BTreeSet::from([".cargo".into()])),
+                    ("member/.cargo".into(), BTreeSet::from([name.into()])),
+                ])),
+                outputs: BTreeSet::new(),
+                clean: true,
+                directories: BTreeMap::new(),
+            };
+            let view = WorkspaceSource::hybrid_workspace(&root, &files).unwrap();
+            assert!(view.nar().is_ok());
+            fs::write(&path, "env.SECRET = { value = 'private', force = true }\n").unwrap();
+            assert!(
+                view.nar()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot be archived")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn workspace_mirrors_bind_only_declared_sources_and_empty_vcs_markers() {
         let root = std::env::temp_dir().join(format!(

@@ -175,12 +175,14 @@ fn main() {{
     assert_eq!(ASSET, include_str!("../../assets/more data.txt"));
 }}
 #[cfg(test)]
-#[test]
-fn generated_file_is_local() {{
-    assert!(std::path::Path::new(env!("OUT_DIR")).join("target/generated.rs").is_file());
-}}
+mod generated_file;
 """
             (template / "app/src/main.rs").write_text(downstream)
+            (template / "app/src/generated_file.rs").write_text(
+                "#[test]\nfn generated_file_is_local() {\n"
+                '    assert!(std::path::Path::new(env!("OUT_DIR")).join("target/generated.rs").is_file());\n'
+                "}\n"
+            )
             (template / ".gitignore").write_text(
                 "/ignored-file\n/.env\n/result\n/target\n/tests/artifacts\n/.cargo/config\n/optional.txt\n"
             )
@@ -305,6 +307,7 @@ fn generated_file_is_local() {{
             launch_cargo = root / "launch-cargo"
             launch_cargo.write_text(
                 f"#!{bash}\n"
+                f'if [[ -z "$RUSTC_WRAPPER" ]]; then shift; exec "{cargo}" "$@"; fi\n'
                 'export CARGO_DYNDRV_TEST_WRAPPER="$RUSTC_WRAPPER"\n'
                 'export CARGO_DYNDRV_TEST_WIDTH="$1"\n'
                 f'export RUSTC_WRAPPER="{adapter}"\n'
@@ -342,7 +345,11 @@ fn generated_file_is_local() {{
                     self.assertTrue(
                         any(m["reason"] == "compiler-artifact" for m in messages)
                     )
-                return timings[label], trace.read_text().splitlines()
+                return timings[label], [
+                    call
+                    for call in trace.read_text().splitlines()
+                    if not call.startswith("tracked view setup ns: ")
+                ]
 
             first = prepare("producer")
             build_json = ("build", "--message-format=json")
@@ -352,6 +359,19 @@ fn generated_file_is_local() {{
                 self.assertLess(elapsed, 3)
             self.assertEqual(calls.count("native"), 5, calls)
             self.assertEqual(len(list((state / "spool").glob("*.json"))), 5)
+            queued = {}
+            for path in (state / "spool").glob("*.json"):
+                record = json.loads(path.read_bytes())
+                arguments = [
+                    base64.b64decode(value)
+                    for value in record["invocation"]["arguments"]
+                ]
+                if (
+                    arguments[arguments.index(b"--crate-name") + 1]
+                    == f"app_{seed}".encode()
+                ):
+                    queued = {path: record}
+            self.assertEqual(len(queued), 1)
             run("native proc-macro parity", [first[1] / "target/debug" / f"app_{seed}"])
             run("promote complete DAG", [self.driver, "promote"])
             self.assertEqual(len(realise_log.read_text().splitlines()), 1)
@@ -403,6 +423,22 @@ fn generated_file_is_local() {{
                 self.assertFalse(workspace_input.joinpath(".env").exists())
                 self.assertFalse(workspace_input.joinpath("ignored-file").exists())
                 self.assertFalse(workspace_input.joinpath("result").is_symlink())
+
+            # Every dependency owner exists in Nix already, but none can
+            # stand in for a producer from a different session.
+            [(queued_path, record)] = queued.items()
+            owner = next(iter(record["dependency_drvs"]))
+            run(
+                "verify older producer output",
+                [nix, "path-info", f"/nix/store/{owner}"],
+            )
+            record["provisional_producers"].append(
+                {"session": str(state / "session-unconfirmed"), "owner": owner}
+            )
+            queued_path.write_text(json.dumps(record))
+            run("discard consumer of unconfirmed producer", [self.driver, "promote"])
+            self.assertFalse(queued_path.with_suffix(".pending").exists())
+            self.assertEqual(len(realise_log.read_text().splitlines()), 1)
 
             consumer = prepare("consumer with spaces")
             old = time.time() - 3600
@@ -591,6 +627,68 @@ fn generated_file_is_local() {{
             self.assertIn("native", calls)
             self.assertFalse(list((state / "spool").iterdir()))
 
+            mask = prepare("large-mask")
+            ignored = mask[0] / ".local"
+            ignored.mkdir()
+            with (mask[0] / ".gitignore").open("a") as file:
+                file.write("/.local/\n")
+            for index in range(50_000):
+                (ignored / str(index)).touch()
+            inspection = (
+                "set -eu; view=$CARGO_DYNDRV_HYBRID_TRACKED_VIEW; "
+                'test -f "$view/Cargo.toml"; test ! -e "$view/.local"; '
+                'for path in "$view"/.*; do test "${path##*/}" != .local; done'
+            )
+            settings = json.loads(mask[2].read_bytes())
+            settings["logical_workspace"] = str(mask[0])
+            mask[2].write_text(json.dumps(settings))
+            trace.write_text("")
+            run(
+                "launch with 50000 ignored files",
+                [
+                    self.driver,
+                    "hybrid-cargo",
+                    "--config",
+                    mask[2],
+                    "--",
+                    bash,
+                    "-c",
+                    inspection,
+                ],
+                cwd=mask[0],
+                env=environment | {"CARGO_TARGET_DIR": str(mask[1] / "target")},
+            )
+            [measurement] = trace.read_text().splitlines()
+            prefix = "tracked view setup ns: "
+            self.assertTrue(measurement.startswith(prefix), measurement)
+            timings["mask 50000 ignored files"] = (
+                int(measurement.removeprefix(prefix)) / 1e9
+            )
+            self.assertLess(timings["mask 50000 ignored files"], 0.05)
+            self.assertEqual(len(list(ignored.iterdir())), 50_000)
+
+            for label, name in [("VCS", "broken-index"), ("overlay", "bad,overlay")]:
+                broken = prepare(name)
+                if label == "VCS":
+                    (broken[0] / ".git/index").write_bytes(b"invalid Git index")
+                _, calls = build(f"{label} failure falls back", broken, *unit)
+                self.assertTrue(
+                    any("workspace view unavailable" in call for call in calls)
+                )
+                self.assertEqual(calls.count("native"), 2, calls)
+                self.assertFalse(list((state / "spool").iterdir()))
+
+            symlinks = prepare("tracked-symlink")
+            (symlinks[0] / "tracked-link").symlink_to("assets/data.txt")
+            run("index symlink", [git, "add", "tracked-link"], cwd=symlinks[0])
+            (symlinks[0] / "upstream/src/lib.rs").write_text(
+                upstream
+                + 'pub const LINK: &str = include_str!("../../tracked-link");\n'
+            )
+            _, calls = build("tracked symlink stays local", symlinks, *unit)
+            self.assertEqual(calls.count("native"), 2, calls)
+            self.assertFalse(list((state / "spool").iterdir()))
+
             leak = prepare("out-dir-escape")
             leak_source = downstream.replace(
                 "fn main() {",
@@ -601,8 +699,7 @@ fn main() {
             (leak[0] / "app/src/main.rs").write_text(leak_source)
             _, calls = build("OUT_DIR escape native", leak, "run", "-q")
             self.assertIn("native", calls)
-            failed = run("reject OUT_DIR escape", [self.driver, "promote"], expected=1)
-            self.assertIn("compiler failed in the promotion sandbox", failed.stderr)
+            run("skip OUT_DIR escape", [self.driver, "promote"])
             self.assertFalse(list((state / "spool").iterdir()))
             leak_retry = prepare("out-dir-escape-retry")
             (leak_retry[0] / "app/src/main.rs").write_text(leak_source)
@@ -623,46 +720,108 @@ fn main() {
             )
             _, calls = build("library OUT_DIR escape native", library, "run", "-q")
             self.assertIn("native", calls)
-            failed = run(
-                "discard dependents of escaping library",
-                [self.driver, "promote"],
-                expected=1,
-            )
-            self.assertIn("compiler failed in the promotion sandbox", failed.stderr)
+            run("discard dependents of escaping library", [self.driver, "promote"])
             self.assertFalse(list((state / "spool").iterdir()))
 
-            env_config = prepare("config-env")
-            subprocess.run(
+            length = prepare("out-dir-length")
+            script = length[0] / "app/build.rs"
+            script.write_text(
+                script.read_text().replace(
+                    "    let out =",
+                    '    println!("cargo:rustc-env=NATIVE_LENGTH={}", std::env::var_os("OUT_DIR").unwrap().len());\n'
+                    "    let out =",
+                )
+            )
+            (length[0] / "app/src/main.rs").write_text(
+                downstream.replace(
+                    "fn main() {",
+                    'const N: usize = env!("OUT_DIR").len();\n'
+                    'fn main() { assert_eq!(N, env!("NATIVE_LENGTH").parse::<usize>().unwrap());',
+                )
+            )
+            length_input = length[0] / "app/src/main.rs"
+            _, calls = build("OUT_DIR length stays native", length, "run", "-q")
+            self.assertIn("native", calls)
+            run("promote dependencies of OUT_DIR length", [self.driver, "promote"])
+            length_hit = prepare("out-dir-length-fresh")
+            shutil.copyfile(length_input, length_hit[0] / "app/src/main.rs")
+            shutil.copyfile(script, length_hit[0] / "app/build.rs")
+            _, calls = build(
+                "fresh OUT_DIR length stays native", length_hit, "run", "-q"
+            )
+            self.assertEqual(calls.count("native"), 1, calls)
+            self.assertFalse(list((state / "spool").iterdir()))
+
+            generated = prepare("generated-upstream")
+            (generated[0] / "upstream/build.rs").write_text(
+                'fn main() { let out = std::env::var_os("OUT_DIR").unwrap(); '
+                'std::fs::write(std::path::Path::new(&out).join("generated.rs"), '
+                '"pub fn number() -> u32 { 42 }").unwrap(); }\n'
+            )
+            (generated[0] / "upstream/src/lib.rs").write_text(
+                upstream.replace(
+                    "pub fn number() -> u32 { 42 }",
+                    'include!(concat!(env!("OUT_DIR"), "/generated.rs"));',
+                )
+            )
+            run(
+                "index upstream build script",
+                [git, "add", "upstream/build.rs"],
+                cwd=generated[0],
+            )
+            _, calls = build("generated upstream native DAG", generated, *build_json)
+            self.assertEqual(calls.count("native"), 6, calls)
+            self.assertEqual(len(list((state / "spool").glob("*.json"))), 6)
+            run("promote generated upstream DAG", [self.driver, "promote"])
+            generated_hit = prepare("generated-upstream-fresh")
+            for path in ("upstream/build.rs", "upstream/src/lib.rs"):
+                shutil.copyfile(generated[0] / path, generated_hit[0] / path)
+            run(
+                "index fresh upstream build script",
+                [git, "add", "upstream/build.rs"],
+                cwd=generated_hit[0],
+            )
+            _, calls = build(
+                "generated upstream fresh hits", generated_hit, *build_json
+            )
+            self.assertNotIn("native", calls)
+
+            tracked_config = prepare("tracked-config-env")
+            (tracked_config[0] / ".cargo/config.toml").write_text(
+                '[env]\nSECRET_CFG = "not-for-the-store"\n'
+            )
+            _, calls = build(
+                "tracked Cargo config secret stays local", tracked_config, *unit
+            )
+            self.assertEqual(calls, ["Cargo configuration requires native compilation"])
+            self.assertFalse(list((state / "spool").iterdir()))
+
+            env_config = prepare("ignored-config-env")
+            run(
+                "untrack active Cargo config",
                 [git, "rm", "--cached", ".cargo/config.toml"],
                 cwd=env_config[0],
-                check=True,
             )
             with (env_config[0] / ".gitignore").open("a") as ignore:
                 ignore.write("/.cargo/config.toml\n")
             (env_config[0] / ".cargo/config.toml").write_text(
-                '[env]\nSECRET_CFG = "topsecret"\n'
+                '[env]\nFEATURE_FROM_CONFIG = "1"\n'
             )
-            (env_config[0] / "upstream/src/lib.rs").write_text(
-                upstream + 'pub const SECRET: &str = env!("SECRET_CFG");\n'
+            probe = env_config[0] / "probe/src/lib.rs"
+            probe.write_text(
+                probe.read_text().replace(
+                    'std::path::Path::new("optional.txt").exists()',
+                    'std::env::var_os("FEATURE_FROM_CONFIG").is_some()',
+                )
             )
-            _, calls = build("Cargo config environment stays local", env_config, *unit)
-            self.assertIn("native", calls)
-            pending = list((state / "spool").glob("*.json"))
-            self.assertEqual(len(pending), 1)
-            compiler_environment = json.loads(pending[0].read_text())["invocation"][
-                "environment"
-            ]
-            self.assertNotIn(
-                b"SECRET_CFG",
-                [base64.b64decode(name) for name, _ in compiler_environment],
+            (env_config[0] / "app/src/main.rs").write_text(
+                downstream.replace(f"!mid_{seed}::OPTIONAL", f"mid_{seed}::OPTIONAL")
             )
-            config_input = Path(
-                json.loads(pending[0].read_text())["invocation"]["trees"][
-                    str(logical / "ws")
-                ]
+            _, calls = build(
+                "ignored Cargo config reaches proc macro", env_config, "run", "-q"
             )
-            run("promote eligible Cargo config dependency", [self.driver, "promote"])
-            self.assertFalse((config_input / ".cargo/config.toml").exists())
+            self.assertEqual(calls, ["Cargo configuration requires native compilation"])
+            self.assertFalse(list((state / "spool").iterdir()))
 
             env_source = (
                 upstream + 'pub const LOCALE: Option<&str> = option_env!("LANG");\n'
@@ -835,6 +994,77 @@ fn main() {
                 )
                 self.assertNotIn("native", trace.read_text().splitlines())
 
+            workspace = Path(
+                cleanup.enter_context(
+                    tempfile.TemporaryDirectory(prefix="dyndrv-in-workspace-target-")
+                )
+            )
+            shutil.copytree(template, workspace, symlinks=True, dirs_exist_ok=True)
+            in_target = prepare("in-workspace-target", existing=workspace)
+            (workspace / "optional.txt").unlink()
+            (workspace / "upstream/src/lib.rs").write_text(
+                upstream
+                + 'pub const LOCAL: &str = include_str!("../../ignored-file");\n'
+            )
+            subprocess.run(
+                [
+                    git,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "commit",
+                    "-qam",
+                    "fixture",
+                ],
+                cwd=workspace,
+                check=True,
+            )
+            self.assertEqual(
+                subprocess.check_output([git, "status", "--porcelain"], cwd=workspace),
+                b"",
+            )
+            settings = json.loads(in_target[2].read_bytes())
+            settings["logical_workspace"] = str(workspace)
+            in_target[2].write_text(json.dumps(settings))
+            local_env = environment | {"CARGO_TARGET_DIR": str(workspace / "target")}
+            # Keep this temporary workspace's externs and final outputs in the
+            # same directory without changing the host's build-dir template.
+            local_cargo = [cargo, "--config", 'build.build-dir="target"']
+            command = [
+                self.driver,
+                "hybrid-cargo",
+                "--config",
+                in_target[2],
+                "--",
+                *local_cargo,
+                "run",
+                "-q",
+            ]
+            run("layoutless in-workspace target", command, cwd=workspace, env=local_env)
+            executable = workspace / "target/debug" / f"app_{seed}"
+            self.assertTrue(executable.is_file())
+            self.assertTrue(
+                list((workspace / "target/debug/deps").glob("libmid_*.rlib"))
+            )
+            app = workspace / "app/src/main.rs"
+            app.write_text(
+                app.read_text().replace(
+                    "fn main() {", 'fn main() { println!("rebuilt");'
+                )
+            )
+            trace.write_text("")
+            rebuilt = run(
+                "layoutless in-workspace incremental rebuild",
+                command,
+                cwd=workspace,
+                env=local_env,
+            )
+            self.assertEqual(rebuilt.stdout.strip(), "rebuilt")
+            self.assertEqual(trace.read_text().splitlines().count("native"), 1)
+            self.assertTrue(executable.is_file())
+            self.assertFalse(list((state / "spool").iterdir()))
+
             baseline = prepare("cargo")
             (baseline[0] / "upstream/src/lib.rs").write_text(benchmark_upstream)
             baseline_env = environment | {
@@ -907,6 +1137,7 @@ fn main() {
                 "source-signatures",
                 "failed-promotions",
                 "spool",
+                "confirmed-producers",
             ):
                 record = state / category / "stale.pending"
                 record.write_text("stale")
