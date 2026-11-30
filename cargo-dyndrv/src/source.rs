@@ -13,6 +13,7 @@ pub const LOGICAL_ROOT: &str = "/build/source";
 pub struct WorkspaceSource {
     pub root: PathBuf,
     compiler_state: BTreeSet<PathBuf>,
+    excluded: BTreeSet<PathBuf>,
 }
 
 pub struct PackageSource {
@@ -200,11 +201,71 @@ impl WorkspaceSource {
         let source = Self {
             root,
             compiler_state,
+            excluded: BTreeSet::new(),
         };
         source.validate(
             Utf8Path::from_path(&source.root).ok_or_else(|| eyre::eyre!("non-UTF8 source root"))?,
         )?;
         Ok(source)
+    }
+
+    pub(crate) fn hybrid_package(root: &Path, outputs: &[PathBuf]) -> Self {
+        let excluded = [".git", ".jj", "target"]
+            .iter()
+            .map(|name| root.join(name))
+            .chain(
+                outputs
+                    .iter()
+                    .filter(|path| path.starts_with(root) && *path != root)
+                    .cloned(),
+            )
+            .collect();
+        Self {
+            root: root.to_path_buf(),
+            compiler_state: BTreeSet::new(),
+            excluded,
+        }
+    }
+
+    pub(crate) fn signature(&self) -> eyre::Result<Vec<(PathBuf, [i128; 5])>> {
+        use std::os::unix::fs::MetadataExt;
+        fn visit(
+            source: &WorkspaceSource,
+            path: &Utf8Path,
+            entries: &mut Vec<(PathBuf, [i128; 5])>,
+        ) -> io::Result<()> {
+            let info = fs::symlink_metadata(path)?;
+            let nanos =
+                |seconds: i64, nanos: i64| i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+            entries.push((
+                path.as_std_path()
+                    .strip_prefix(&source.root)
+                    .unwrap()
+                    .into(),
+                [
+                    info.dev().into(),
+                    info.ino().into(),
+                    info.size().into(),
+                    nanos(info.mtime(), info.mtime_nsec()),
+                    nanos(info.ctime(), info.ctime_nsec()),
+                ],
+            ));
+            match source.metadata(path)? {
+                FileSystemMetadata::Directory => {
+                    for name in source.read_dir(path)? {
+                        visit(source, &path.join(name), entries)?;
+                    }
+                }
+                FileSystemMetadata::File { .. } => {}
+                _ => return Err(io::Error::other("unsupported package source")),
+            }
+            Ok(())
+        }
+        let root =
+            Utf8Path::from_path(&self.root).ok_or_else(|| eyre::eyre!("non-UTF8 package root"))?;
+        let mut entries = Vec::new();
+        visit(self, root, &mut entries)?;
+        Ok(entries)
     }
 
     fn validate(&self, path: &Utf8Path) -> io::Result<()> {
@@ -299,6 +360,7 @@ impl FileSystem for &WorkspaceSource {
                 );
             }
         }
+        names.retain(|name| !self.excluded.contains(path.join(name).as_std_path()));
         Ok(names.into_iter().collect())
     }
 

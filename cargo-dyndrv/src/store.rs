@@ -60,7 +60,7 @@ pub(crate) fn source_nar(real_path: &Path) -> eyre::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn prepared_nar_path(source_nar: &[u8]) -> StorePath {
+pub(crate) fn prepared_nar_path(source_nar: &[u8]) -> StorePath {
     let name = StorePathName::from_str("bound-workspace-src")
         .expect("the fixed prepared-source name is valid");
     let address = ContentAddress::NixArchive(SHA256.digest(source_nar));
@@ -119,6 +119,56 @@ pub async fn add_to_store_nar<T: DaemonStore>(
         cache.insert(real_path, store_path.clone());
         Ok(store_path)
     }
+}
+
+/// Nix text objects include the ordered reference set in their address.
+pub(crate) fn text_path(
+    name: &str,
+    contents: &[u8],
+    references: &BTreeSet<StorePath>,
+) -> eyre::Result<StorePath> {
+    use harmonia_utils_hash::HashFormat;
+    use std::fmt::Write;
+    let store_dir = StoreDir::default();
+    let mut fingerprint = String::from("text");
+    for path in references {
+        write!(
+            fingerprint,
+            ":{}",
+            path.to_absolute_path(&store_dir).display()
+        )?;
+    }
+    write!(
+        fingerprint,
+        ":{}:{store_dir}:{name}",
+        SHA256.digest(contents).as_base16()
+    )?;
+    Ok(StorePath::from_hash(
+        &harmonia_utils_hash::Sha256::digest(fingerprint),
+        name.parse()?,
+    ))
+}
+
+/// The daemon resolves floating outputs by their registered derivation path.
+pub(crate) async fn query_output(
+    socket: &Path,
+    drv: &StorePath,
+) -> eyre::Result<Option<StorePath>> {
+    use harmonia_store_remote::HandshakeDaemonStore;
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_millis(100), async {
+        let mut daemon = harmonia_store_remote::DaemonClientBuilder::new()
+            .build_unix(socket)
+            .await?
+            .handshake()
+            .await?;
+        Ok(daemon
+            .query_derivation_output_map(drv)
+            .await?
+            .remove(&OUTPUT_OUT)
+            .flatten())
+    })
+    .await?
 }
 
 pub async fn add_drv_to_store<T: DaemonStore>(

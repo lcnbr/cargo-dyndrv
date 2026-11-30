@@ -8,7 +8,7 @@ use std::path::Path;
 
 pub mod generated;
 #[cfg(target_os = "linux")]
-mod overlay;
+pub mod overlay;
 
 #[derive(Clone, Copy)]
 pub enum Writable<'a> {

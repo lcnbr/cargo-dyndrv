@@ -1,7 +1,9 @@
 //! Drive unmodified Cargo at its process boundary. Capture mode observes native
 //! execution; Nix mode binds actual commands to immutable compiler inputs. Cargo
 //! retains command construction, scheduling, build scripts and target ownership.
+mod launcher;
 mod nix;
+use self::nix::hybrid;
 use self::nix::{Backend, SnapshotMode};
 use color_eyre::eyre;
 use color_eyre::eyre::{Context, bail};
@@ -324,6 +326,18 @@ impl Session {
 /// Dispatch before UTF-8 CLI parsing: compiler arguments may contain native bytes.
 pub(crate) fn dispatch(arguments: &[OsString]) -> Option<eyre::Result<()>> {
     let executable = Path::new(arguments.first()?);
+    if executable.file_name() == Some(OsStr::new(hybrid::WRAPPER)) {
+        return Some(hybrid::wrapper(&arguments[1..]));
+    }
+    match arguments.get(1).and_then(|arg| arg.to_str()) {
+        Some("promote") => return Some(hybrid::promote(&arguments[2..])),
+        Some("hybrid-clean") => return Some(launcher::clean(&arguments[2..])),
+        Some("hybrid-cargo") => return Some(launcher::run(&arguments[2..], false)),
+        Some("nix-cargo") if arguments.get(2).is_some_and(|arg| arg == "--canonical") => {
+            return Some(launcher::run(&arguments[3..], true));
+        }
+        _ => {}
+    }
     if matches!(
         executable.file_name().and_then(OsStr::to_str),
         Some(RUSTC_WRAPPER | RUSTDOC_WRAPPER)

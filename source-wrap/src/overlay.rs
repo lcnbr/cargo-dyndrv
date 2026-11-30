@@ -40,35 +40,9 @@ impl Mounts {
         {
             return Err(io::Error::other("overlay requires a private /build owner"));
         }
-        if fs::read_dir("/proc/self/task")?.count() != 1 {
-            return Err(io::Error::other("overlay owner must be single-threaded"));
-        }
-        // Exclusive ownership precedes any namespace change. Never mount over
-        // a pre-existing directory or enter a shared mount namespace.
+        // A builder may only use an exclusively created mount owner.
         fs::create_dir(root)?;
-        // SAFETY: these calls have no pointer arguments. unshare changes only
-        // this single-threaded builder's user and mount namespaces.
-        let (uid, gid) = unsafe { (getuid(), getgid()) };
-        if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNS) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))?;
-        fs::write("/proc/self/setgroups", "deny\n")?;
-        fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))?;
-        // MS_REC | MS_PRIVATE prevents propagation to any ancestor namespace.
-        // SAFETY: every non-null pointer refers to a live NUL-terminated string.
-        if unsafe {
-            mount(
-                std::ptr::null(),
-                c"/".as_ptr(),
-                std::ptr::null(),
-                MS_REC | MS_PRIVATE,
-                std::ptr::null(),
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        private_namespace()?;
         Ok(Self {
             root: root.into(),
             next: 0,
@@ -158,24 +132,55 @@ impl Mounts {
         self.next += 1;
         fs::create_dir(&storage)?;
         fs::set_permissions(&storage, info.permissions())?;
-        let source = CString::new(storage.as_os_str().as_bytes())?;
-        let target = CString::new(destination.as_os_str().as_bytes())?;
-        // SAFETY: both buffers live for this synchronous call. The empty source
-        // is exclusively owned, and new established a private mount namespace.
-        // The bind keeps compiler paths intact while dependency copies and
-        // output links use the ordinary /build filesystem, outside overlayfs.
-        if unsafe {
-            mount(
-                source.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                MS_BIND,
-                std::ptr::null(),
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        bind_directory(&storage, destination)
     }
+}
+
+pub fn private_namespace() -> io::Result<()> {
+    if fs::read_dir("/proc/self/task")?.count() != 1 {
+        return Err(io::Error::other("overlay owner must be single-threaded"));
+    }
+    // SAFETY: these calls have no pointer arguments. unshare changes only
+    // this single-threaded builder's user and mount namespaces.
+    let (uid, gid) = unsafe { (getuid(), getgid()) };
+    if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNS) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))?;
+    fs::write("/proc/self/setgroups", "deny\n")?;
+    fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))?;
+    // MS_REC | MS_PRIVATE prevents propagation to any ancestor namespace.
+    // SAFETY: every non-null pointer refers to a live NUL-terminated string.
+    if unsafe {
+        mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            MS_REC | MS_PRIVATE,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn bind_directory(source: &Path, target: &Path) -> io::Result<()> {
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: both strings live through mount. Callers own a private mount namespace.
+    if unsafe {
+        mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            MS_BIND | MS_REC,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

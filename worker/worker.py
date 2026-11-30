@@ -10,6 +10,7 @@ import hashlib
 import itertools
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -384,7 +385,8 @@ def namespace(configuration, arguments):
 
 
 class Worker:
-    def __init__(self, bootstrap, workspace, action, arguments):
+    def __init__(self, bootstrap, workspace, action, arguments, *, mode="nix"):
+        self.mode = mode
         self.bootstrap = bootstrap
         self.spec = json.loads((bootstrap / "environment.json").read_text())
         self.source_overlay = self.spec.get("source_overlay", False)
@@ -421,16 +423,7 @@ class Worker:
         self.workspace = workspace.resolve()
         self.action = action
         self.arguments = arguments
-        state = os.environ.get("CARGO_DYNDRV_STATE")
-        self.state = (
-            Path(state)
-            if state
-            else Path(
-                os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
-            )
-            / "cargo-dyndrv"
-        )
-        self.state = self.state.absolute()
+        self.state = self.default_state()
         settings = {}
         config_path = Path(
             os.environ.get("CARGO_DYNDRV_STORE_CONFIG", "/etc/cargo-dyndrv/store.json")
@@ -524,6 +517,181 @@ class Worker:
                 "NIX_BUILD_TOP": "/build",
             }
         )
+
+    @staticmethod
+    def default_state():
+        if state := os.environ.get("CARGO_DYNDRV_STATE"):
+            return Path(state).absolute()
+        common = Path("/common/build-cache") / pwd.getpwuid(os.geteuid()).pw_name
+        if common.is_dir() and os.access(common, os.W_OK | os.X_OK):
+            return common / "cargo-dyndrv"
+        return (
+            Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
+            / "cargo-dyndrv"
+        ).absolute()
+
+    def runtime_runner(self, stage):
+        runner = stage / "runtime-runner.py"
+        runner_code = (
+            f"import os,sys\nos.environ['PATH'] = {self.spec['runtime_path']!r}\n"
+        )
+        if self.action == "run":
+            runner_code += "os.chdir(os.environ['CARGO_DYNDRV_ORIGINAL_CWD'])\n"
+            self.environment["CARGO_DYNDRV_ORIGINAL_CWD"] = str(self.workspace)
+        content = runner_code + "os.execvpe(sys.argv[1],sys.argv[1:],os.environ)\n"
+        if not runner.is_file() or runner.read_text() != content:
+            runner.write_text(content)
+        compiler = self.environment["RUSTC"]
+        host_cache = stage / "runtime-host.json"
+        host = None
+        if compiler.startswith("/nix/store/"):
+            try:
+                cached = json.loads(host_cache.read_text())
+                if cached["compiler"] == compiler:
+                    host = cached["host"]
+            except (OSError, ValueError, KeyError):
+                pass
+        if host is None:
+            host = (
+                subprocess.check_output([compiler, "-vV"], text=True)
+                .split("host: ")[1]
+                .splitlines()[0]
+            )
+            if compiler.startswith("/nix/store/"):
+                write_json(host_cache, {"compiler": compiler, "host": host})
+        name = "CARGO_TARGET_" + host.upper().replace("-", "_") + "_RUNNER"
+        self.environment[name] = (
+            self.spec["python"] + " " + str(self.logical / runner.name)
+        )
+        return name
+
+    @staticmethod
+    def stat_signature(path):
+        info = path.stat()
+        return [
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        ]
+
+    def hybrid_vendor(self, directory, stage):
+        lock = self.workspace / "Cargo.lock"
+        signature = self.stat_signature(lock)
+        cache = directory / "vendor.json"
+        cached = None
+        if self.spec.get("vendor_lockfile_only") is True:
+            try:
+                cached = json.loads(cache.read_text())
+            except (OSError, ValueError):
+                pass
+        if (
+            cached
+            and cached["signature"] == signature
+            and Path(cached["vendor"]).is_dir()
+            and (stage / "vendor.toml").is_file()
+        ):
+            return cached["packages"]
+        vendor = self.vendor_input(lock)
+        configuration, packages = self.vendor_layout(vendor, stage)
+        (stage / "vendor.toml").write_text(tomli_w.dumps(configuration))
+        if self.stat_signature(lock) == signature:
+            write_json(
+                cache,
+                {
+                    "signature": signature,
+                    "vendor": str(vendor),
+                    "packages": packages,
+                },
+            )
+        return packages
+
+    def hybrid(self):
+        identity = hashlib.sha256(str(self.workspace).encode()).hexdigest()[:16]
+        policy = hashlib.sha256(
+            (self.bootstrap / "environment.json").read_bytes()
+            + self.daemon.mode.encode()
+            + os.fsencode(self.logical)
+        ).hexdigest()[:16]
+        directory = self.state / "hybrid" / identity / policy
+        stage = directory / "stage"
+        roots = [{"original": str(self.workspace), "logical": str(self.logical / "ws")}]
+        with locked(directory.parent / "workspace.lock") as lock:
+            if self.action == "clean":
+                if (stage / "build-directory.json").exists():
+                    run(
+                        [self.spec["driver"], "hybrid-clean", directory / "layout.json"]
+                    )
+                return
+            for name in ("ws", "target"):
+                (stage / name).mkdir(parents=True, exist_ok=True)
+            packages = self.hybrid_vendor(directory, stage)
+            self.environment.update(
+                {
+                    "CARGO_DYNDRV_STATE": str(self.state),
+                    **{name: str(self.logical / "ws") for name in self.workspace_names},
+                }
+            )
+            # The launcher binds Cargo's expanded path, using the login template.
+            for name in ("CARGO_BUILD_BUILD_DIR", "CARGO_HOME", "HOME"):
+                if name in os.environ:
+                    self.environment[name] = os.environ[name]
+            if self.action in {"run", "test"}:
+                self.runtime_runner(stage)
+            settings = {
+                "socket": str(self.daemon.socket),
+                "real_store": str(self.daemon.store_root),
+                "nix": self.spec["nix"],
+                "workspace": str(self.workspace),
+                "logical_workspace": str(self.logical / "ws"),
+                "inputs": self.spec["inputs"],
+                "package_store_inputs": {
+                    package["target"]: package["source"] for package in packages
+                },
+                "included_names": sorted(self.workspace_names),
+                "omitted_names": sorted(self.runtime_names - self.workspace_names),
+                "omitted_prefixes": list(self.runtime_prefixes),
+            }
+            layout = {
+                "physical_workspace": str(self.workspace),
+                "stage": str(stage),
+                "logical": str(self.logical),
+                "vendor_config": str(self.logical / "vendor.toml"),
+                "cargo": self.spec["cargo"],
+                "packages": packages,
+            }
+            backend, mounts = directory / "backend.json", directory / "layout.json"
+            for path, values in ((backend, settings), (mounts, layout)):
+                body = json.dumps(values, sort_keys=True)
+                if not path.is_file() or path.read_text() != body:
+                    path.write_text(body)
+            executable = (
+                self.spec["nextest"]
+                if self.arguments[:1] == ["nextest"]
+                else self.spec["cargo"]
+            )
+            arguments = self.mapped_command(roots)
+            configuration = ["--config", str(self.logical / "vendor.toml")]
+            if self.arguments[:1] == ["nextest"]:
+                arguments[2:2] = configuration
+            else:
+                arguments[:0] = configuration
+            run(
+                [
+                    self.spec["driver"],
+                    "hybrid-cargo",
+                    "--config",
+                    backend,
+                    "--layout",
+                    mounts,
+                    "--",
+                    executable,
+                    *arguments,
+                ],
+                env=self.environment,
+                pass_fds=(lock.fileno(),),
+            )
 
     def staging_environment(self):
         environment = (
@@ -1073,6 +1241,7 @@ class Worker:
             "clean",
             "gc",
             "stop",
+            "promote",
         }
         if self.action not in actions | self.spec.get("action_executables", {}).keys():
             raise ValueError(f"dyndrv does not support {self.action}")
@@ -1099,6 +1268,29 @@ class Worker:
                 env=self.staging_environment(),
             )
             return
+        if self.action == "promote":
+            with self.daemon.lease():
+                run(
+                    [self.spec["driver"], "promote"],
+                    env=self.client
+                    | {
+                        "CARGO_DYNDRV_STATE": str(self.state),
+                    },
+                )
+            return
+        if self.mode == "hybrid":
+            if self.action not in {
+                "build",
+                "run",
+                "check",
+                "clippy",
+                "test",
+                "list",
+                "doc",
+                "clean",
+            }:
+                raise ValueError(f"hybrid mode does not support {self.action}")
+            return self.hybrid()
         with timings.phase("original_metadata"):
             metadata = self.original_metadata(locate=self.action in {"clean", "audit"})
         workspace = (
@@ -1257,26 +1449,8 @@ class Worker:
                 }
             )
             runtime_names = set(self.runtime_names)
-            if self.action == "run":
-                runner = stage / "runtime-runner.py"
-                runner.write_text(
-                    "import os,sys\nos.chdir(os.environ['CARGO_DYNDRV_ORIGINAL_CWD'])\nos.execvpe(sys.argv[1],sys.argv[1:],os.environ)\n"
-                )
-                self.environment["CARGO_DYNDRV_ORIGINAL_CWD"] = str(self.workspace)
-                host = (
-                    subprocess.check_output(
-                        [self.environment["RUSTC"], "-vV"], text=True
-                    )
-                    .split("host: ")[1]
-                    .splitlines()[0]
-                )
-                runner_name = (
-                    "CARGO_TARGET_" + host.upper().replace("-", "_") + "_RUNNER"
-                )
-                self.environment[runner_name] = (
-                    self.spec["python"] + " " + str(self.logical / runner.name)
-                )
-                runtime_names.add(runner_name)
+            if self.action in {"run", "test"}:
+                runtime_names.add(self.runtime_runner(stage))
             session.parent.mkdir(exist_ok=True)
             namespace_config = directory / "namespace.json"
             write_json(
@@ -1528,6 +1702,11 @@ def main():
     parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--action", required=True)
+    parser.add_argument(
+        "--mode",
+        choices=("nix", "hybrid"),
+        default=os.environ.get("CARGO_DYNDRV_MODE", "nix"),
+    )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not args.arguments or args.arguments[0] != "--":
@@ -1539,7 +1718,9 @@ def main():
 
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, interrupted)
-    Worker(args.bootstrap, args.workspace, args.action, args.arguments[1:]).run()
+    Worker(
+        args.bootstrap, args.workspace, args.action, args.arguments[1:], mode=args.mode
+    ).run()
 
 
 if __name__ == "__main__":

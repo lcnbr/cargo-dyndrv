@@ -528,6 +528,11 @@ class WorkerRetentionTests(unittest.TestCase):
             "roots": [],
             "package_sources": ["/logical/workspace"],
         }
+        self.enterContext(
+            mock.patch.object(
+                worker.Worker, "runtime_runner", return_value="CARGO_TARGET_TEST_RUNNER"
+            )
+        )
         self.namespace = self.enterContext(
             mock.patch.object(worker.Worker, "run_namespace")
         )
@@ -597,6 +602,7 @@ class WorkerRetentionTests(unittest.TestCase):
 
     def run_worker(self, action="check"):
         runner = worker.Worker.__new__(worker.Worker)
+        runner.mode = "nix"
         runner.bootstrap = self.bootstrap
         runner.workspace = self.workspace
         runner.state = self.state

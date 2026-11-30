@@ -147,11 +147,11 @@ dependencies = [
 name = "cargo-dyndrv"
 version = "0.1.0"
 dependencies = [
- "compile-wrap",
  "bytes",
  "cargo-compiler-recipe",
  "cargo_metadata",
  "color-eyre",
+ "compile-wrap",
  "data-encoding",
  "harmonia-protocol",
  "harmonia-store-aterm",

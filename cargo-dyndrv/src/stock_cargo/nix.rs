@@ -7,6 +7,7 @@ use crate::{
     tools::Tool,
     util::IntoBytes,
 };
+pub(super) mod hybrid;
 mod incremental;
 mod jobserver;
 mod metadata;
@@ -265,6 +266,8 @@ struct Invocation {
     cwd: PathBuf,
     output: CompilerOutput,
     incremental: Option<incremental::State>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hybrid: bool,
     jobserver: bool,
     source_overlay: bool,
     #[serde(default)]
@@ -275,6 +278,110 @@ struct Invocation {
     environment: Vec<(Vec<u8>, Vec<u8>)>,
     // Original Cargo path -> immutable Nix input, including transitive files.
     dependencies: BTreeMap<PathBuf, PathBuf>,
+}
+
+const INVOCATION_NAME: &str = "stock-cargo-invocation.json";
+
+struct CanonicalDrv {
+    request: Vec<u8>,
+    request_path: StorePath,
+    references: BTreeSet<StorePath>,
+    derivation: Derivation,
+    path: StorePath,
+}
+
+impl CanonicalDrv {
+    fn new(
+        invocation: &Invocation,
+        builder: &Path,
+        mut references: BTreeSet<StorePath>,
+    ) -> eyre::Result<Self> {
+        let store_dir = StoreDir::default();
+        references.insert(Backend::store_path(builder)?);
+        for path in invocation
+            .trees
+            .values()
+            .chain(invocation.dependencies.values())
+        {
+            references.insert(Backend::store_path(path)?);
+        }
+        references.insert(Backend::store_path(Path::new(OsStr::from_bytes(
+            &invocation.program,
+        )))?);
+        if let Some(input) = invocation
+            .incremental
+            .as_ref()
+            .and_then(|state| state.input.as_ref())
+        {
+            references.insert(Backend::store_path(input)?);
+        }
+        let request = serde_json::to_vec(invocation)?;
+        let request_path = store::text_path(INVOCATION_NAME, &request, &references)?;
+        let name = format!("stock-cargo-{}", &Backend::digest(&request)[..24]);
+        let all_references: BTreeSet<_> = references
+            .iter()
+            .cloned()
+            .chain([request_path.clone()])
+            .collect();
+        let derivation = Derivation {
+            name: StorePathName::from_str(&name)?,
+            outputs: BTreeMap::from([(
+                store::OUTPUT_OUT.clone(),
+                DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
+            )]),
+            inputs: all_references
+                .iter()
+                .cloned()
+                .map(SingleDerivedPath::Opaque)
+                .collect(),
+            platform: store::PLATFORM.clone(),
+            builder: builder.to_path_buf().into_bytes(),
+            args: vec![
+                "stock-compile".into(),
+                request_path.to_absolute_path(&store_dir).into_bytes(),
+            ],
+            env: BTreeMap::from([(
+                "out".into(),
+                Placeholder::standard_output(&store::OUTPUT_OUT).into_bytes(),
+            )]),
+            structured_attrs: None,
+        };
+        let bytes = harmonia_store_aterm::print_derivation_aterm(
+            &store_dir,
+            &derivation.clone().into_full(),
+        );
+        let path = store::text_path(&format!("{name}.drv"), &bytes, &all_references)?;
+        Ok(Self {
+            request,
+            request_path,
+            references,
+            derivation,
+            path,
+        })
+    }
+
+    async fn register<T: DaemonStore>(self, daemon: &mut T) -> eyre::Result<StorePath> {
+        let path = daemon
+            .add_ca_to_store(
+                INVOCATION_NAME,
+                ContentAddressMethodAlgorithm::Text,
+                &self.references,
+                false,
+                self.request.as_slice(),
+            )
+            .await?
+            .path;
+        if path != self.request_path {
+            bail!("daemon returned a different compiler request address");
+        }
+        let name = self.derivation.name.to_string();
+        let path =
+            store::add_drv_to_store(daemon, &StoreDir::default(), self.derivation, &name).await?;
+        if path != self.path {
+            bail!("daemon returned a different compiler derivation address");
+        }
+        Ok(path)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1003,18 +1110,30 @@ impl Backend {
             trees.insert(source.clone(), input);
         }
         let builder_started = Instant::now();
-        let builder_nar = store::source_nar(&std::env::current_exe()?)?;
-        let builder_store = daemon
-            .add_ca_to_store(
-                "stock-cargo-compiler-builder",
-                ContentAddressMethodAlgorithm::NixArchive(SHA256),
-                &references,
-                false,
-                builder_nar.as_slice(),
-            )
-            .await?
-            .path
-            .to_absolute_path(&store_dir);
+        let executable = std::env::current_exe()?;
+        let mut builder_nar_bytes = 0;
+        let builder_store = if let Ok(root) = Self::store_path(&executable)
+            && daemon.is_valid_path(&root).await?
+        {
+            // Keep the installed executable's dynamic loader and runtime
+            // references even when the compiler uses another toolchain closure.
+            daemon.add_temp_root(&root).await?;
+            executable
+        } else {
+            let nar = store::source_nar(&executable)?;
+            builder_nar_bytes = nar.len();
+            daemon
+                .add_ca_to_store(
+                    "stock-cargo-compiler-builder",
+                    ContentAddressMethodAlgorithm::NixArchive(SHA256),
+                    &references,
+                    false,
+                    nar.as_slice(),
+                )
+                .await?
+                .path
+                .to_absolute_path(&store_dir)
+        };
         let builder_seconds = builder_started.elapsed().as_secs_f64();
         let prepared = CompilerInputs {
             trees,
@@ -1048,7 +1167,7 @@ impl Backend {
                 "handshakeSeconds": handshake_seconds,
                 "trees": tree_times,
                 "builderImportSeconds": builder_seconds,
-                "builderNarBytes": builder_nar.len(),
+                "builderNarBytes": builder_nar_bytes,
                 "guardSeconds": guard_started.elapsed().as_secs_f64(),
             }),
         )?;
@@ -1857,6 +1976,7 @@ impl Backend {
             cwd,
             output,
             incremental,
+            hybrid: false,
             jobserver: self.config.jobserver_socket_directory.is_some(),
             source_overlay: self.config.source_overlay,
             private_target: self.config.private_target,
@@ -1966,69 +2086,23 @@ impl Backend {
         // Capture this invocation's explicit generated inputs first, so a
         // dependency snapshot cannot hide their current contents.
         invocation.dependencies = self.dependencies(args, &mut invocation.trees)?;
-        let request = serde_json::to_vec(&invocation)?;
-        let request_key = Self::digest(&request);
         let mut references = self
             .config
             .inputs
             .iter()
-            .chain([&inputs.builder_store])
-            .chain(invocation.trees.values())
-            .map(|p| Self::store_path(p))
+            .map(|path| Self::store_path(path))
             .collect::<eyre::Result<BTreeSet<_>>>()?;
-        references.insert(Self::store_path(Path::new(program))?);
         let (rustc, _) = Self::compiler(program, args)
             .ok_or_else(|| eyre::eyre!("unsupported Cargo compiler driver chain"))?;
         references.insert(Self::store_path(Path::new(rustc))?);
-        for path in invocation.dependencies.values() {
-            references.insert(Self::store_path(path)?);
-        }
-        if let Some(input) = invocation
-            .incremental
-            .as_ref()
-            .and_then(|state| state.input.as_ref())
-        {
-            references.insert(Self::store_path(input)?);
-        }
-        let request_path = daemon
-            .add_ca_to_store(
-                "stock-cargo-invocation.json",
-                ContentAddressMethodAlgorithm::Text,
-                &references,
-                false,
-                request.as_slice(),
-            )
-            .await?
-            .path;
-        references.insert(request_path.clone());
-        self.pin(&mut daemon, &request_path.to_absolute_path(&store_dir))
-            .await?;
-        let name = format!("stock-cargo-{}", &request_key[..24]);
-        let drv = Derivation {
-            name: StorePathName::from_str(&name)?,
-            outputs: BTreeMap::from([(
-                store::OUTPUT_OUT.clone(),
-                DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
-            )]),
-            inputs: references
-                .into_iter()
-                .map(SingleDerivedPath::Opaque)
-                .collect(),
-            platform: store::PLATFORM.clone(),
-            builder: inputs.builder_store.to_path_buf().into_bytes(),
-            args: vec![
-                "stock-compile".into(),
-                request_path.to_absolute_path(&store_dir).into_bytes(),
-            ],
-            env: BTreeMap::from([(
-                "out".into(),
-                Placeholder::standard_output(&store::OUTPUT_OUT).into_bytes(),
-            )]),
-            structured_attrs: None,
-        };
-        let drv_path = store::add_drv_to_store(&mut daemon, &store_dir, drv, &name)
+        let recipe = CanonicalDrv::new(&invocation, &inputs.builder_store, references)?;
+        let request_key = Self::digest(&recipe.request);
+        let request_path = recipe.request_path.to_absolute_path(&store_dir);
+        let drv_path = recipe
+            .register(&mut daemon)
             .await?
             .to_absolute_path(&store_dir);
+        self.pin(&mut daemon, &request_path).await?;
         self.pin(&mut daemon, &drv_path).await?;
         let submitted = started.elapsed().as_secs_f64();
         let mut command = Command::new(&self.config.nix);
@@ -2359,7 +2433,9 @@ impl Backend {
         if invocation.private_target && !invocation.source_overlay {
             bail!("private target storage requires source overlays");
         }
-        Self::scratch(&invocation.source)?;
+        if !invocation.hybrid || !invocation.source.starts_with("/nix/store") {
+            Self::scratch(&invocation.source)?;
+        }
         Self::scratch(&invocation.target)?;
         invocation.output.validate(&invocation.target)?;
         let arguments: Vec<_> = invocation
@@ -2379,11 +2455,10 @@ impl Backend {
         {
             bail!("incremental declaration does not match compiler arguments");
         }
-        if !invocation
-            .trees
-            .keys()
-            .any(|source| invocation.cwd.starts_with(source))
-            || invocation.source.starts_with(&invocation.target)
+        if !invocation.trees.keys().any(|source| {
+            invocation.cwd.starts_with(source)
+                || invocation.hybrid && source.starts_with(&invocation.cwd)
+        }) || invocation.source.starts_with(&invocation.target)
         {
             bail!("invalid invocation layout")
         }
@@ -2496,6 +2571,10 @@ impl Backend {
                 "exitCode": result.status.code()
             })
         );
+        if invocation.hybrid && !result.status.success() {
+            std::io::stderr().write_all(&result.stderr)?;
+            bail!("hybrid compiler failed with {}", result.status);
+        }
         let publication_started = Instant::now();
         if let Some(products) = products {
             products.report(&invocation.incremental.as_ref().unwrap().directory)?;
@@ -2545,8 +2624,13 @@ impl Backend {
         compile_wrap::publish(&stage, &output.join("artifacts"))?;
         let artifact_publication_seconds = artifact_publication_started.elapsed().as_secs_f64();
         let incremental_publication_started = Instant::now();
-        if let Some(state) = &invocation.incremental {
+        if let Some(state) = &invocation.incremental
+            && !invocation.hybrid
+        {
             state.publish(&output)?;
+        }
+        if invocation.hybrid {
+            Self::write_json(&output.join(hybrid::DEPENDENCIES), &invocation.dependencies)?;
         }
         let incremental_publication_seconds =
             incremental_publication_started.elapsed().as_secs_f64();
@@ -3768,6 +3852,7 @@ mod tests {
             cwd: source.clone(),
             output: CompilerOutput::Stdout,
             incremental: None,
+            hybrid: false,
             jobserver: false,
             source_overlay: true,
             private_target: false,

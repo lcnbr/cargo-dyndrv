@@ -59,6 +59,60 @@ required checks. GammaLoop uses one authoritative runner for its Cargo and Nix
 comparisons. Optional package, documentation and WASM publication can remain
 outside required-check completion.
 
+== Hybrid local-first mode
+
+Select the hybrid worker with `--mode hybrid` or `CARGO_DYNDRV_MODE=hybrid`.
+With an administered system store, run the worker with the existing bootstrap:
+
+```sh
+cargo-dyndrv-worker --bootstrap "$bootstrap" --workspace "$workspace" \
+  --mode hybrid --action build -- build --locked
+cargo-dyndrv-worker --bootstrap "$bootstrap" --workspace "$workspace" \
+  --action promote --
+```
+
+The launcher mounts the physical workspace at the logical workspace path. Cargo
+reads and writes its usual fingerprints, build-script outputs, and incremental
+state in storage owned by that workspace. The launcher caches Cargo's expanded
+build directory using manifest, lockfile, and Cargo configuration stat
+signatures. A lockfile-only vendor provider also reuses its vendor index while
+the lockfile signature and immutable store path remain valid.
+
+On a compiler cache hit the wrapper copies artifacts into Cargo's output
+directory and forwards rustc diagnostics and artifact notifications. It
+checks the local origin of each explicit extern before looking up the unit.
+A local or unverifiable origin keeps downstream compilation native. A store
+miss runs rustc with Cargo's jobserver and incremental directory, then queues
+eligible work. Compiler probes, Clippy workspace wrappers, and rustdoc run
+directly.
+
+`cargo-dyndrv promote` processes queued work for the selected state directory.
+The worker's `promote` action also starts the private daemon when needed. The
+promoter verifies pending source archives and uses the registered Nix
+derivation output as the lookup key. Floating results are produced by sandboxed
+compilers. An incremental invocation gets an initially empty incremental
+directory in the sandbox. Links in the promoter's GC root directory retain the
+derivation and its output.
+
+For synchronous seeding, `cargo-dyndrv nix-cargo --canonical --config FILE
+[--layout FILE] -- COMMAND ARGS` takes the same configuration and arguments
+as `hybrid-cargo` and builds eligible misses before returning artifacts to
+Cargo. The existing `nix-cargo --nix-config` command remains the audited session
+route with per-artifact receipts.
+
+The worker defaults to `/common/build-cache/<user>/cargo-dyndrv` where that
+per-user directory is writable. Set `CARGO_DYNDRV_STATE` to choose another
+location. The system store enables cross-user reuse and the private store
+scopes reuse to its owner. Hybrid mode expects a workspace rooted at the
+requested directory with relative path dependencies inside that workspace.
+Compiler actions requiring native library search paths
+or reading a relocated environment value as compiler input fall back to
+native execution.
+
+Run `tests/worker/test_hybrid.py --driver PATH` under the Nix development
+shell to qualify both producers against the system daemon. The test reports
+Cargo and hybrid timings. Add `--benchmark` to use a larger upstream crate.
+
 == Backend configuration and worker ownership
 
 `backend.json` is a strict JSON object. Unknown fields are rejected. The current
