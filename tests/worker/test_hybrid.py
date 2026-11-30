@@ -933,29 +933,84 @@ fn main() {
                     "allow_untracked_workspace": True,
                 }
                 config.write_text(json.dumps(settings))
+                def resolve_owned_build_dir(ws, env, owned_root):
+                    meta = json.loads(
+                        subprocess.check_output(
+                            [
+                                cargo,
+                                "metadata",
+                                "--format-version=1",
+                                "--no-deps",
+                                "--offline",
+                            ],
+                            env=env,
+                            cwd=ws,
+                        )
+                    )
+                    candidate = Path(meta["build_directory"])
+                    if candidate.is_relative_to(owned_root):
+                        return env, candidate
+                    if not candidate.exists():
+                        probe = owned_root / ".build-dir-ownership-probe"
+                        (probe / "src").mkdir(parents=True, exist_ok=True)
+                        (probe / "Cargo.toml").write_text(
+                            '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n'
+                        )
+                        (probe / "src/lib.rs").write_text("")
+                        probe_meta = json.loads(
+                            subprocess.check_output(
+                                [
+                                    cargo,
+                                    "metadata",
+                                    "--format-version=1",
+                                    "--no-deps",
+                                    "--offline",
+                                ],
+                                env=env,
+                                cwd=probe,
+                            )
+                        )
+                        probe_dir = Path(probe_meta["build_directory"])
+                        shutil.rmtree(probe)
+                        if (
+                            probe_dir != candidate
+                            and not candidate.is_relative_to(probe_dir)
+                            and not probe_dir.is_relative_to(candidate)
+                        ):
+                            self.addCleanup(shutil.rmtree, candidate, True)
+                            return env, candidate
+                    isolated_env = env | {
+                        "CARGO_BUILD_BUILD_DIR": str(
+                            owned_root / "isolated-build/{workspace-path-hash}"
+                        )
+                    }
+                    isolated_meta = json.loads(
+                        subprocess.check_output(
+                            [
+                                cargo,
+                                "metadata",
+                                "--format-version=1",
+                                "--no-deps",
+                                "--offline",
+                            ],
+                            env=isolated_env,
+                            cwd=ws,
+                        )
+                    )
+                    return isolated_env, Path(isolated_meta["build_directory"])
+
                 layoutless_env = environment | {
                     "CARGO_TARGET_DIR": str(fixture / "target")
                 }
+                layoutless_env, physical_build = resolve_owned_build_dir(
+                    workspace, layoutless_env, fixture
+                )
                 run(
                     "layoutless lockfile",
                     [cargo, "generate-lockfile", "--offline"],
                     env=layoutless_env,
                     cwd=workspace,
                 )
-                metadata = json.loads(
-                    subprocess.check_output(
-                        [
-                            cargo,
-                            "metadata",
-                            "--format-version=1",
-                            "--no-deps",
-                            "--offline",
-                        ],
-                        env=layoutless_env,
-                        cwd=workspace,
-                    )
-                )
-                physical_build = Path(metadata["build_directory"])
                 if "CARGO_BUILD_BUILD_DIR" in environment:
                     self.assertTrue(
                         physical_build.is_relative_to(fixture)
@@ -963,8 +1018,6 @@ fn main() {
                             Path(environment["CARGO_BUILD_BUILD_DIR"]).parent
                         )
                     )
-                if physical_build != fixture / "target":
-                    self.addCleanup(shutil.rmtree, physical_build, True)
                 command = [
                     self.driver,
                     "hybrid-cargo",
@@ -1082,8 +1135,44 @@ fn main() {
             build_dir = Path(json.loads(result)["build_directory"])
             if template_path := environment.get("CARGO_BUILD_BUILD_DIR"):
                 self.assertIn(Path(template_path).parent, build_dir.parents)
-            if build_dir != baseline[1] / "target":
-                self.addCleanup(shutil.rmtree, build_dir, True)
+            if not build_dir.is_relative_to(root):
+                if not build_dir.exists():
+                    probe = root / ".baseline-ownership-probe"
+                    (probe / "src").mkdir(parents=True, exist_ok=True)
+                    (probe / "Cargo.toml").write_text(
+                        '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n'
+                    )
+                    (probe / "src/lib.rs").write_text("")
+                    probe_dir = Path(
+                        json.loads(
+                            subprocess.check_output(
+                                [
+                                    cargo,
+                                    "metadata",
+                                    "--format-version=1",
+                                    "--no-deps",
+                                    "--offline",
+                                ],
+                                cwd=probe,
+                                env=baseline_env,
+                            )
+                        )["build_directory"]
+                    )
+                    shutil.rmtree(probe)
+                    if (
+                        probe_dir != build_dir
+                        and not build_dir.is_relative_to(probe_dir)
+                        and not probe_dir.is_relative_to(build_dir)
+                    ):
+                        self.addCleanup(shutil.rmtree, build_dir, True)
+                    else:
+                        baseline_env["CARGO_BUILD_BUILD_DIR"] = str(
+                            root / "baseline-build/{workspace-path-hash}"
+                        )
+                else:
+                    baseline_env["CARGO_BUILD_BUILD_DIR"] = str(
+                        root / "baseline-build/{workspace-path-hash}"
+                    )
             run("cargo cold", [cargo, "build"], env=baseline_env, cwd=baseline[0])
             for _ in range(5):
                 run("cargo warm", [cargo, "build"], env=baseline_env, cwd=baseline[0])

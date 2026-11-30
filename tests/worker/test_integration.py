@@ -216,7 +216,7 @@ class Harness:
 
     @staticmethod
     def parser(description, directory, *, timeout=240, bootstrap_required=True):
-        parser = argparse.ArgumentParser(description=description)
+        parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
         parser.add_argument(
             "--directory",
             type=Path,

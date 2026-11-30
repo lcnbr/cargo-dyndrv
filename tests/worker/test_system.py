@@ -221,7 +221,7 @@ def qualify(bootstrap, second_user, evidence):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--second-user", default="codex-dummy-5")
     parser.add_argument(

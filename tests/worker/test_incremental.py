@@ -250,7 +250,7 @@ class Qualification:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--directory", type=Path, default=ROOT / "target/dyndrv-validation/incremental"
     )

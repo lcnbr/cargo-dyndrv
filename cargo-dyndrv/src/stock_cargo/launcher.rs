@@ -61,7 +61,10 @@ fn cargo_home_dir(cwd: &Path, environment: &BTreeMap<OsString, OsString>) -> Opt
 }
 
 fn cli_config_args(program: &OsStr, args: &[OsString]) -> Result<Vec<OsString>, ()> {
-    if Path::new(program).file_name() != Some(OsStr::new("cargo")) {
+    if !matches!(
+        Path::new(program).file_name().and_then(OsStr::to_str),
+        Some("cargo" | "cargo-nextest")
+    ) {
         return Ok(Vec::new());
     }
     let mut configs = Vec::new();
@@ -91,7 +94,15 @@ impl Workspace {
     ) -> eyre::Result<Self> {
         let mut command = Command::new(cargo);
         command.args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
-        if let Some(config) = vendor_config {
+        let has_vendor = vendor_config.is_some_and(|vc| {
+            let expected = workspace.join(vc);
+            cli_configs
+                .iter()
+                .any(|cfg| workspace.join(Path::new(cfg)) == expected)
+        });
+        if let Some(config) = vendor_config
+            && !has_vendor
+        {
             command.arg("--config").arg(config);
         }
         for config in cli_configs {
@@ -729,9 +740,10 @@ mod tests {
         );
 
         let cli = cli_config_args(
-            OsStr::new("cargo"),
+            OsStr::new("cargo-nextest"),
             &[
-                OsString::from("build"),
+                OsString::from("nextest"),
+                OsString::from("run"),
                 OsString::from("--config"),
                 OsString::from("build.build-dir=\"/cli1/{workspace-path-hash}\""),
                 OsString::from("--config=build.build-dir=\"/cli2\""),
