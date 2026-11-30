@@ -321,13 +321,17 @@ class EvidencePacket:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    package = commands.add_parser("package", help="seal existing evidence files")
+    package = commands.add_parser(
+        "package", help="seal existing evidence files", allow_abbrev=False
+    )
     package.add_argument("--spec", type=Path, required=True)
     package.add_argument("--root", type=Path, required=True)
     package.add_argument("--output", type=Path, required=True)
-    validate = commands.add_parser("validate", help="verify a self-contained packet")
+    validate = commands.add_parser(
+        "validate", help="verify a self-contained packet", allow_abbrev=False
+    )
     validate.add_argument("packet", type=Path)
     args = parser.parse_args()
     started = time.perf_counter()

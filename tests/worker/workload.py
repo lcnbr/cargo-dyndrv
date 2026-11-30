@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-parser = argparse.ArgumentParser()
+parser = argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument("--bootstrap", type=Path, required=True)
 parser.add_argument("--backend", choices=("cargo", "dyndrv"), default="dyndrv")
 parser.add_argument("--action", required=True)

@@ -1753,7 +1753,7 @@ def main():
         if sys.argv[3] != "--":
             raise ValueError("namespace command requires --")
         namespace(configuration, sys.argv[4:])
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--action", required=True)

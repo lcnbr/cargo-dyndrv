@@ -933,6 +933,7 @@ fn main() {
                     "allow_untracked_workspace": True,
                 }
                 config.write_text(json.dumps(settings))
+
                 def resolve_owned_build_dir(ws, env, owned_root):
                     meta = json.loads(
                         subprocess.check_output(
@@ -1241,7 +1242,7 @@ fn main() {
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--driver", required=True, type=Path)
     parser.add_argument(
         "--benchmark",
