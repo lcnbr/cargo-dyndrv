@@ -101,9 +101,26 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn strip_bom_and_shebang(source: &str) -> &str {
+    fn is_rust_whitespace(ch: char) -> bool {
+        matches!(
+            ch,
+            '\u{0009}'
+                | '\u{000A}'
+                | '\u{000B}'
+                | '\u{000C}'
+                | '\u{000D}'
+                | '\u{0020}'
+                | '\u{0085}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+    }
+
     fn skip_trivia(mut rest: &str) -> Option<&str> {
         loop {
-            rest = rest.trim_start();
+            rest = rest.trim_start_matches(is_rust_whitespace);
             if let Some(after_line) = rest.strip_prefix("//") {
                 rest = after_line
                     .find('\n')
@@ -146,8 +163,10 @@ fn strip_bom_and_shebang(source: &str) -> &str {
 #[derive(Default)]
 struct OutDirScanState {
     found_out_dir_include: bool,
+    has_path_attribute: bool,
     opaque_targets: BTreeSet<PathBuf>,
     code_targets: BTreeSet<PathBuf>,
+    mod_filenames: BTreeSet<String>,
 }
 
 pub(super) fn out_dir_is_include_only(
@@ -157,8 +176,12 @@ pub(super) fn out_dir_is_include_only(
 ) -> eyre::Result<bool> {
     let mut state = OutDirScanState::default();
     let mut unparsed = Vec::new();
-    for file in prerequisites(contents).flat_map(paths) {
+    for (index, file) in prerequisites(contents).flat_map(paths).enumerate() {
         let file = Path::new(OsStr::from_bytes(&file));
+        let normalized = normalize_path(file);
+        if index == 0 {
+            state.code_targets.insert(normalized.clone());
+        }
         let bytes = resolve(file)?;
         if let Ok(text) = std::str::from_utf8(&bytes)
             && let Ok(tokens) = strip_bom_and_shebang(text).parse::<TokenStream>()
@@ -171,11 +194,19 @@ pub(super) fn out_dir_is_include_only(
                 &mut state,
             )?;
         } else {
-            unparsed.push(normalize_path(file));
+            unparsed.push(normalized);
         }
     }
     for path in unparsed {
-        if !state.opaque_targets.contains(&path) || state.code_targets.contains(&path) {
+        let mod_collision = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| state.mod_filenames.contains(name));
+        if state.has_path_attribute
+            || mod_collision
+            || !state.opaque_targets.contains(&path)
+            || state.code_targets.contains(&path)
+        {
             bail!("rustc prerequisite could not be tokenized for OUT_DIR check");
         }
     }
@@ -315,12 +346,30 @@ fn inspect_out_dir(
             && bare_ident(name) == "path"
             && eq.as_char() == '='
         {
-            let Some(literal_path) = string(value).filter(|text| !text.contains("OUT_DIR")) else {
-                bail!("non-literal #[path] attribute alongside OUT_DIR");
-            };
+            state.has_path_attribute = true;
+            if let Some(literal_path) = string(value) {
+                if literal_path.contains("OUT_DIR") {
+                    bail!("OUT_DIR appears inside #[path] attribute");
+                }
+                state
+                    .code_targets
+                    .insert(normalize_path(&file_dir.join(literal_path)));
+            }
+        }
+        if !in_attribute
+            && let [
+                TokenTree::Ident(keyword),
+                TokenTree::Ident(module),
+                TokenTree::Punct(semi),
+                ..,
+            ] = rest
+            && keyword == "mod"
+            && semi.as_char() == ';'
+        {
             state
-                .code_targets
-                .insert(normalize_path(&file_dir.join(literal_path)));
+                .mod_filenames
+                .insert(format!("{}.rs", bare_ident(module)));
+            state.mod_filenames.insert("mod.rs".to_owned());
         }
         let next_attr = matches!(
             rest,
@@ -505,6 +554,7 @@ mod tests {
             r#"const N: usize = env!("OUT_DIR").len();"#,
             r#"const N: usize = env!(concat!("OUT_", "DIR")).len();"#,
             "#!/usr/bin/tool (\nconst N: usize = env\n!(concat!(\"OUT_\", \"DIR\")).len();",
+            "#!\u{200e}[doc = env!(concat!(\"OUT_\", \"DIR\"))]\nfn generated() {}",
             "const BAD: &str = \"unterminated;",
             r#"const P: Option<&str> = option_env!(concat!("OUT_", "DIR"));"#,
             r#"const P: Option<&str> = option_env!(r"OUT_DIR");"#,
@@ -567,6 +617,44 @@ mod tests {
                 |_| Ok(format!("/* {valid} */\nproc_macro_generated_env!();").into_bytes()),
             )
             .unwrap()
+        );
+        assert!(
+            out_dir_is_include_only(
+                b"crate.d: src/lib.rs src/inner/payload.rs\n\nsrc/lib.rs:\nsrc/inner/payload.rs:\n# env-dep:OUT_DIR=/generated\n",
+                Path::new("/generated"),
+                |path| {
+                    Ok(if path == Path::new("src/lib.rs") {
+                        br#"
+                            const D: &str = include_str!(concat!(env!("OUT_DIR"), "/ok.txt"));
+                            const B: &[u8] = include_bytes!("inner/payload.rs");
+                            mod inner { #[path = "payload.rs"] mod payload; }
+                        "#
+                        .to_vec()
+                    } else {
+                        b"const BAD: &str = \"unterminated;".to_vec()
+                    })
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            out_dir_is_include_only(
+                b"crate.d: src/lib.rs src/extra.rs\n\nsrc/lib.rs:\nsrc/extra.rs:\n# env-dep:OUT_DIR=/generated\n",
+                Path::new("/generated"),
+                |path| {
+                    Ok(if path == Path::new("src/lib.rs") {
+                        br#"
+                            const D: &str = include_str!(concat!(env!("OUT_DIR"), "/ok.txt"));
+                            const B: &[u8] = include_bytes!("extra.rs");
+                            mod extra;
+                        "#
+                        .to_vec()
+                    } else {
+                        b"const BAD: &str = \"unterminated;".to_vec()
+                    })
+                },
+            )
+            .is_err()
         );
     }
 
