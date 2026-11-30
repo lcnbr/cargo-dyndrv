@@ -150,18 +150,30 @@ pub(crate) fn text_path(
 }
 
 /// Verify a known input-addressed path without resolving floating realisations.
-pub(crate) async fn verify_output(socket: &Path, output: &StorePath) -> eyre::Result<bool> {
+pub(crate) async fn with_valid_output(
+    socket: &Path,
+    output: &StorePath,
+    deliver: impl FnOnce() -> eyre::Result<()>,
+) -> eyre::Result<bool> {
     use harmonia_store_remote::HandshakeDaemonStore;
     use std::time::Duration;
-    tokio::time::timeout(Duration::from_millis(100), async {
+    let (daemon, valid) = tokio::time::timeout(Duration::from_millis(500), async {
         let mut daemon = harmonia_store_remote::DaemonClientBuilder::new()
             .build_unix(socket)
             .await?
             .handshake()
             .await?;
-        Ok(daemon.is_valid_path(output).await?)
+        daemon.add_temp_root(output).await?;
+        let valid = daemon.is_valid_path(output).await?;
+        Ok::<_, eyre::Report>((daemon, valid))
     })
-    .await?
+    .await??;
+    if valid {
+        deliver()?;
+    }
+    // The daemon connection owns the temporary GC root through delivery.
+    drop(daemon);
+    Ok(valid)
 }
 
 pub async fn add_drv_to_store<T: DaemonStore>(

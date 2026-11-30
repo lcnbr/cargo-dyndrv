@@ -161,6 +161,7 @@ dependencies = [
  "harmonia-store-remote",
  "harmonia-utils-hash",
  "libc",
+ "memchr",
  "nix-nar",
  "serde",
  "serde_json",

@@ -78,26 +78,40 @@ build directory using manifest, lockfile, and Cargo configuration stat
 signatures. A lockfile-only vendor provider also reuses its vendor index while
 the lockfile signature and immutable store path remain valid.
 
-On a compiler cache hit the wrapper copies artifacts into Cargo's output
-directory and forwards rustc diagnostics and artifact notifications. It
-checks the local origin of each explicit extern before looking up the unit.
-A local or unverifiable origin keeps downstream compilation native. A store
-miss runs rustc with Cargo's jobserver and incremental directory, then queues
-eligible work. The wrapper computes the input-addressed output path locally.
-It contacts the daemon only to verify an output already present on disk that
-this user has not verified before. Compiler probes, Clippy workspace wrappers,
-and rustdoc run directly.
+On a compiler cache hit the wrapper verifies the known output with the daemon
+and holds a temporary GC root while copying artifacts and forwarding rustc
+diagnostics and readiness notifications. It skips the connection when the
+output is absent. Compiler probes, Clippy workspace wrappers, and rustdoc
+run directly.
 
-`cargo-dyndrv promote` processes queued work for the selected state directory.
-The worker's `promote` action also starts the private daemon when needed. The
-promoter verifies pending source archives and builds the input-addressed
-derivation in the sandbox. Workspace crates share a filtered workspace snapshot,
-including sibling files. Git workspaces contribute tracked files and ordinary
-unignored additions, with untracked dotfiles and symlinks excluded.
-An incremental invocation gets an initially empty incremental directory in
-the sandbox. Promotion stops after a compiler failure or two transport failures.
-Promotion, clean, and private-store GC prune roots and cache records after
-seven days or when their retention limit is reached.
+On a miss the wrapper runs rustc with Cargo's jobserver and incremental
+directory. Receipts for queued artifacts let downstream crates queue during
+the same build, including when Cargo starts them as soon as upstream metadata
+is ready. `cargo-dyndrv promote` validates and uploads source archives,
+registers input-addressed derivations in dependency order, and submits one
+parallel Nix build per store transport. A changed source or failed compile
+discards affected downstream records. The worker also starts the private daemon
+when needed.
+
+Git and Jujutsu workspaces contribute tracked regular files, including
+sibling assets and tracked dotfiles. The launcher lists those files once per
+Cargo invocation and the wrapper checks their signatures before each workspace
+compile. For clean tracked workspaces, a private overlay gives native rustc the
+same filtered tree as the sandbox and leaves Cargo and runtime programs with the
+working tree. Unignored additions keep workspace crates native until tracked or
+ignored. Non-VCS source capture requires `allow_untracked_workspace` in
+the hybrid settings. Tracked file contents are archived verbatim.
+
+Promotion takes build-script environment bindings from Cargo's recorded
+`rustc-env` output. Compiler units whose dep-info records an omitted environment
+value stay local. Promoted artifacts containing the sandbox `OUT_DIR` path are
+rejected before delivery.
+
+Hybrid builds accept Cargo's `--target-dir` for final outputs. The worker uses
+the exported Cargo build-dir template for split intermediates. The sandbox
+starts with an empty incremental directory. Promotion, clean, and private-store
+GC prune roots and cache records after seven days or at the retention limit.
+A delivered hit renews the corresponding roots.
 
 For synchronous seeding, `cargo-dyndrv nix-cargo --canonical --config FILE
 [--layout FILE] -- COMMAND ARGS` takes the same configuration and arguments
@@ -105,9 +119,8 @@ as `hybrid-cargo` and builds eligible misses before returning artifacts to
 Cargo. The existing `nix-cargo --nix-config` command remains the audited session
 route with per-artifact receipts and floating content-addressed outputs.
 It requires a trusted system-daemon connection because Nix 2.34.8 can accept
-unsigned floating realisations from untrusted clients. For a controlled legacy
-experiment, `CARGO_DYNDRV_UNSAFE_SYSTEM_FLOATING_CA=1` explicitly bypasses this
-check. Hybrid and canonical use input-addressed outputs.
+unsigned floating realisations from untrusted clients. Hybrid and canonical
+use input-addressed outputs.
 
 The worker defaults to `/common/build-cache/<user>/cargo-dyndrv` where that
 per-user directory is writable. Set `CARGO_DYNDRV_STATE` to choose another

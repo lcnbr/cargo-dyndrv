@@ -106,6 +106,15 @@ fn escape_path(path: &[u8], dialect: Dialect, output: &mut Vec<u8>) {
 pub(super) fn rewrite(contents: &[u8], path: impl Fn(&[u8]) -> Vec<u8>) -> eyre::Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut first_rule = true;
+    // Rustc emits a phony rule for every prerequisite, in the same order.
+    // The phony rule ends at a colon, so a literal trailing backslash is
+    // distinguishable from a space escape even when the main rule is ambiguous.
+    let prerequisites: Vec<_> = contents
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.starts_with(b"#") && !line.windows(2).any(|pair| pair == b": "))
+        .filter_map(|line| line.strip_suffix(b":"))
+        .collect();
+    let raw_prerequisites = prerequisites.join(&b' ');
     for line in contents.split_inclusive(|b| *b == b'\n') {
         let body = line.strip_suffix(b"\n").unwrap_or(line);
         if let Some(value) = body.strip_prefix(b"# env-dep:OUT_DIR=") {
@@ -133,11 +142,17 @@ pub(super) fn rewrite(contents: &[u8], path: impl Fn(&[u8]) -> Vec<u8>) -> eyre:
             } else {
                 path(&paths(target).into_iter().next().unwrap_or_default())
             };
-            let deps: Vec<_> = dependencies
-                .into_iter()
-                .flat_map(paths)
-                .map(|file| path(&file))
-                .collect();
+            let mut deps = match dependencies {
+                Some(dependencies) if dependencies == raw_prerequisites => prerequisites
+                    .iter()
+                    .map(|file| path(&paths(file).into_iter().next().unwrap_or_default()))
+                    .collect(),
+                Some(dependencies) => paths(dependencies).iter().map(|file| path(file)).collect(),
+                None => Vec::new(),
+            };
+            // Put a trailing backslash last so Cargo's space-only parser
+            // cannot consume its separator. Make can encode either order.
+            deps.sort_by_key(|file| file.ends_with(b"\\"));
             let rule = |dialect| {
                 let mut rule = Vec::new();
                 escape_path(&target, dialect, &mut rule);
@@ -158,8 +173,13 @@ pub(super) fn rewrite(contents: &[u8], path: impl Fn(&[u8]) -> Vec<u8>) -> eyre:
                 let cargo = rule(Dialect::Cargo);
                 if cargo != make {
                     output.extend(b"# ");
-                    output.extend(cargo);
+                    output.extend_from_slice(&cargo);
                     output.push(b'\n');
+                    if cargo.ends_with(b"\\") {
+                        // Make continues a comment ending in backslash onto
+                        // the following line. Leave a blank continuation line.
+                        output.push(b'\n');
+                    }
                 }
                 first_rule = false;
             }
@@ -177,6 +197,16 @@ pub(super) fn rewrite(contents: &[u8], path: impl Fn(&[u8]) -> Vec<u8>) -> eyre:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_trailing_backslash_does_not_merge_prerequisites_or_hide_the_make_rule() {
+        let input = b"lib.d: lib.rs first\\ second\n\nlib.rs:\nfirst\\:\nsecond:\n";
+        let output = rewrite(input, |path| path.to_vec()).unwrap();
+        assert_eq!(
+            output,
+            b"# lib.d: lib.rs second first\\\n\nlib.d: lib.rs second first\\\\\n\nlib.rs:\nfirst\\\\:\nsecond:\n"
+        );
+    }
 
     #[test]
     fn rewritten_paths_keep_cargo_and_make_escaping() {

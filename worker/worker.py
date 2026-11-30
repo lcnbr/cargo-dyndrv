@@ -608,11 +608,13 @@ class Worker:
         return packages
 
     def hybrid(self):
+        arguments, target = self.hybrid_target()
         identity = hashlib.sha256(str(self.workspace).encode()).hexdigest()[:16]
         policy = hashlib.sha256(
             (self.bootstrap / "environment.json").read_bytes()
             + self.daemon.mode.encode()
             + os.fsencode(self.logical)
+            + (os.fsencode(target) if target is not None else b"")
         ).hexdigest()[:16]
         directory = self.state / "hybrid" / identity / policy
         stage = directory / "stage"
@@ -621,7 +623,11 @@ class Worker:
             if self.action == "clean":
                 if (stage / "build-directory.json").exists():
                     run(
-                        [self.spec["driver"], "hybrid-clean", directory / "layout.json"],
+                        [
+                            self.spec["driver"],
+                            "hybrid-clean",
+                            directory / "layout.json",
+                        ],
                         env=self.client | {"CARGO_DYNDRV_STATE": str(self.state)},
                     )
                 else:
@@ -639,8 +645,24 @@ class Worker:
                     **{name: str(self.logical / "ws") for name in self.workspace_names},
                 }
             )
+            self.environment["NIX_ENFORCE_PURITY"] = "0"
             # The launcher binds Cargo's expanded path, using the login template.
             for name in ("CARGO_BUILD_BUILD_DIR", "CARGO_HOME", "HOME"):
+                if name in os.environ:
+                    self.environment[name] = os.environ[name]
+            for name in (
+                "SSH_AUTH_SOCK",
+                "VIRTUAL_ENV",
+                "CONDA_PREFIX",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+            ):
                 if name in os.environ:
                     self.environment[name] = os.environ[name]
             if self.action in {"run", "test"}:
@@ -666,6 +688,7 @@ class Worker:
                 "vendor_config": str(self.logical / "vendor.toml"),
                 "cargo": self.spec["cargo"],
                 "packages": packages,
+                "physical_target": str(target) if target is not None else None,
             }
             backend, mounts = directory / "backend.json", directory / "layout.json"
             for path, values in ((backend, settings), (mounts, layout)):
@@ -677,7 +700,7 @@ class Worker:
                 if self.arguments[:1] == ["nextest"]
                 else self.spec["cargo"]
             )
-            arguments = self.mapped_command(roots)
+            arguments = self.mapped_command(roots, arguments)
             configuration = ["--config", str(self.logical / "vendor.toml")]
             if self.arguments[:1] == ["nextest"]:
                 arguments[2:2] = configuration
@@ -886,8 +909,30 @@ class Worker:
             )
         )
 
-    def mapped_command(self, roots):
-        arguments = list(self.arguments)
+    def hybrid_target(self):
+        arguments = []
+        target = None
+        remaining = iter(self.arguments)
+        for argument in remaining:
+            if argument == "--":
+                arguments.extend([argument, *remaining])
+                break
+            if argument == "--target-dir":
+                value = next(remaining, "")
+            elif argument.startswith("--target-dir="):
+                value = argument.split("=", 1)[1]
+            else:
+                arguments.append(argument)
+                continue
+            if not value or value.startswith("--") or target is not None:
+                raise ValueError("Provide a single nonempty Cargo --target-dir")
+            target = (Path.cwd() / value).resolve()
+            if self.workspace.is_relative_to(target):
+                raise ValueError("Cargo --target-dir cannot contain the workspace")
+        return arguments, target
+
+    def mapped_command(self, roots, arguments=None):
+        arguments = list(self.arguments if arguments is None else arguments)
         for index, argument in enumerate(arguments):
             if argument == "--":
                 break

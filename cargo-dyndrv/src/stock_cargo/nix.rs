@@ -13,7 +13,8 @@ mod jobserver;
 mod metadata;
 use color_eyre::eyre::{self, Context, bail};
 use harmonia_protocol::types::TrustLevel;
-use harmonia_store_aterm::input_address::{UnfilledOutput, fill_outputs};
+use harmonia_store_aterm::hash_modulo::{HashModulo, hash_input_modulo, hash_modulo};
+use harmonia_store_aterm::input_address::make_output_path;
 use harmonia_store_content_address::ContentAddressMethodAlgorithm;
 use harmonia_store_derivation::{
     derivation::{Derivation, DerivationOutput, DerivationT},
@@ -22,7 +23,7 @@ use harmonia_store_derivation::{
 };
 use harmonia_store_path::{StoreDir, StorePath, StorePathName};
 use harmonia_store_remote::{DaemonStore, HandshakeDaemonStore};
-use harmonia_utils_hash::{Algorithm::SHA256, HashFormat};
+use harmonia_utils_hash::{Algorithm::SHA256, HashFormat, Sha256};
 use libc::{
     AT_EACCESS, AT_FDCWD, EACCES, EROFS, O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK, ST_RDONLY, W_OK,
 };
@@ -37,6 +38,7 @@ use std::iter;
 use std::mem::MaybeUninit;
 use std::os::unix::fs as unix_fs;
 use std::process;
+use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -284,6 +286,15 @@ struct Invocation {
 
 const INVOCATION_NAME: &str = "stock-cargo-invocation.json";
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeIdentity {
+    drv: StorePath,
+    hash: [u8; 32],
+}
+
+type DependencyDrvs = BTreeMap<StorePath, RecipeIdentity>;
+
 struct CanonicalDrv {
     request: Vec<u8>,
     request_path: StorePath,
@@ -291,6 +302,7 @@ struct CanonicalDrv {
     derivation: Derivation,
     path: StorePath,
     expected_out: Option<StorePath>,
+    hash: Option<Sha256>,
 }
 
 impl CanonicalDrv {
@@ -298,6 +310,7 @@ impl CanonicalDrv {
         invocation: &Invocation,
         builder: &Path,
         mut references: BTreeSet<StorePath>,
+        dependency_drvs: &DependencyDrvs,
     ) -> eyre::Result<Self> {
         let store_dir = StoreDir::default();
         references.insert(Backend::store_path(builder)?);
@@ -318,58 +331,82 @@ impl CanonicalDrv {
         {
             references.insert(Backend::store_path(input)?);
         }
+        let mut input_drvs = BTreeMap::new();
+        for (output, identity) in dependency_drvs {
+            references.remove(output);
+            input_drvs.insert(identity.drv.clone(), Sha256::new(&identity.hash));
+        }
         let request = serde_json::to_vec(invocation)?;
         let request_path = store::text_path(INVOCATION_NAME, &request, &references)?;
         let name = format!("stock-cargo-{}", &Backend::digest(&request)[..24]);
-        let all_references: BTreeSet<_> = references
+        let sources: BTreeSet<_> = references
             .iter()
             .cloned()
             .chain([request_path.clone()])
             .collect();
-        let template = DerivationT {
+        let mut derivation = DerivationT {
             name: StorePathName::from_str(&name)?,
-            outputs: BTreeMap::from([(store::OUTPUT_OUT.clone(), UnfilledOutput)]),
-            inputs: all_references.clone(),
+            outputs: BTreeMap::from([(store::OUTPUT_OUT.clone(), DerivationOutput::Deferred)]),
+            inputs: sources
+                .into_iter()
+                .map(SingleDerivedPath::Opaque)
+                .chain(input_drvs.keys().map(|path| SingleDerivedPath::Built {
+                    drv_path: Arc::new(SingleDerivedPath::Opaque(path.clone())),
+                    output: store::OUTPUT_OUT.clone(),
+                }))
+                .collect(),
             platform: store::PLATFORM.clone(),
             builder: builder.to_path_buf().into_bytes(),
             args: vec![
                 "stock-compile".into(),
                 request_path.to_absolute_path(&store_dir).into_bytes(),
             ],
-            // Nix masks the existing out entry when hashing the final drv.
             env: BTreeMap::from([("out".into(), Default::default())]),
             structured_attrs: None,
         };
-        let (expected_out, env) = if invocation.hybrid {
-            let filled = fill_outputs(&store_dir, template.clone())?;
-            (Some(filled.outputs[&store::OUTPUT_OUT].clone()), filled.env)
+        let (expected_out, hash) = if invocation.hybrid {
+            let lookup = |drv: &StorePath| {
+                input_drvs
+                    .get(drv)
+                    .copied()
+                    .map(HashModulo::DrvHash)
+                    .ok_or_else(|| io::Error::other("missing dependency derivation hash"))
+            };
+            let hash = hash_modulo(&store_dir, &derivation, lookup)?
+                .ok_or_else(|| eyre::eyre!("hybrid derivation has a deferred input"))?;
+            let output = make_output_path(&store_dir, &derivation.name, &hash, &store::OUTPUT_OUT)?;
+            derivation.env.insert(
+                "out".into(),
+                output.to_absolute_path(&store_dir).into_bytes(),
+            );
+            derivation.outputs.insert(
+                store::OUTPUT_OUT.clone(),
+                DerivationOutput::InputAddressed(output.clone()),
+            );
+            // Nix uses the filled derivation's hash when another derivation
+            // names it as an input, and the masked hash for its own path.
+            let HashModulo::DrvHash(input_hash) =
+                hash_input_modulo(&store_dir, &derivation, lookup)?
+            else {
+                bail!("hybrid derivation has no statically computable input hash");
+            };
+            (Some(output), Some(input_hash))
         } else {
-            (
-                None,
-                BTreeMap::from([(
-                    "out".into(),
-                    Placeholder::standard_output(&store::OUTPUT_OUT).into_bytes(),
-                )]),
-            )
+            derivation.env.insert(
+                "out".into(),
+                Placeholder::standard_output(&store::OUTPUT_OUT).into_bytes(),
+            );
+            derivation.outputs.insert(
+                store::OUTPUT_OUT.clone(),
+                DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
+            );
+            (None, None)
         };
-        let output = expected_out.clone().map_or(
-            DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(SHA256)),
-            DerivationOutput::InputAddressed,
-        );
-        let derivation = Derivation {
-            name: template.name,
-            outputs: BTreeMap::from([(store::OUTPUT_OUT.clone(), output)]),
-            inputs: template
-                .inputs
-                .into_iter()
-                .map(SingleDerivedPath::Opaque)
-                .collect(),
-            platform: template.platform,
-            builder: template.builder,
-            args: template.args,
-            env,
-            structured_attrs: None,
-        };
+        let all_references = derivation
+            .inputs
+            .iter()
+            .map(|input| input.root_path().clone())
+            .collect();
         let bytes = harmonia_store_aterm::print_derivation_aterm(
             &store_dir,
             &derivation.clone().into_full(),
@@ -382,6 +419,7 @@ impl CanonicalDrv {
             derivation,
             path,
             expected_out,
+            hash,
         })
     }
 
@@ -404,15 +442,6 @@ impl CanonicalDrv {
             store::add_drv_to_store(daemon, &StoreDir::default(), self.derivation, &name).await?;
         if path != self.path {
             bail!("daemon returned a different compiler derivation address");
-        }
-        if let Some(expected) = self.expected_out
-            && daemon
-                .query_derivation_output_map(&path)
-                .await?
-                .remove(&store::OUTPUT_OUT)
-                != Some(Some(expected))
-        {
-            bail!("daemon returned a different compiler output address");
         }
         Ok(path)
     }
@@ -713,8 +742,6 @@ impl Backend {
         // from untrusted clients. Legacy sessions still use floating outputs.
         if matches!(config.store_mode, StoreMode::System)
             && daemon.trust_level() != Some(TrustLevel::Trusted)
-            && std::env::var_os("CARGO_DYNDRV_UNSAFE_SYSTEM_FLOATING_CA").as_deref()
-                != Some(OsStr::new("1"))
         {
             bail!(
                 "floating-CA system sessions require a trusted daemon connection; use nix-cargo --canonical"
@@ -2146,7 +2173,12 @@ impl Backend {
         let (rustc, _) = Self::compiler(program, args)
             .ok_or_else(|| eyre::eyre!("unsupported Cargo compiler driver chain"))?;
         references.insert(Self::store_path(Path::new(rustc))?);
-        let recipe = CanonicalDrv::new(&invocation, &inputs.builder_store, references)?;
+        let recipe = CanonicalDrv::new(
+            &invocation,
+            &inputs.builder_store,
+            references,
+            &BTreeMap::new(),
+        )?;
         let request_key = Self::digest(&recipe.request);
         let request_path = recipe.request_path.to_absolute_path(&store_dir);
         let drv_path = recipe
@@ -2513,6 +2545,11 @@ impl Backend {
         {
             bail!("invalid invocation layout")
         }
+        if invocation.hybrid && !hybrid::dependencies_built(&invocation.dependencies)? {
+            fs::create_dir(&output)?;
+            Self::write_json(&output.join("status.json"), &1)?;
+            return Ok(());
+        }
         let input_started = Instant::now();
         let mut materializer = if invocation.source_overlay {
             source_wrap::Materializer::overlay(Path::new("/build/.dyndrv-source-overlays"))?
@@ -2677,6 +2714,11 @@ impl Backend {
                 }
                 fs::hard_link(&artifact, stage.join(artifact.file_name().unwrap()))?;
             }
+        }
+        if invocation.hybrid && !hybrid::safe_artifacts(&stage)? {
+            fs::create_dir(&output)?;
+            Self::write_json(&output.join("status.json"), &1)?;
+            return Ok(());
         }
         fs::create_dir(&output)?;
         compile_wrap::publish(&stage, &output.join("artifacts"))?;

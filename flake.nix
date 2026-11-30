@@ -130,6 +130,7 @@
               ENV_WRAP = lib.getExe (makeHelper "env-wrap");
               TARGET_ENV = lib.getExe (makeHelper "target-env");
               CARGO_DYNDRV_GIT = lib.getExe final.buildPackages.git;
+              CARGO_DYNDRV_JJ = lib.getExe final.buildPackages.jujutsu;
 
               LN = lib.getExe' final.buildPackages.coreutils "ln";
             };

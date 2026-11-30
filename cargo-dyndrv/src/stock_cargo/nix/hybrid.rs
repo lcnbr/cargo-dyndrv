@@ -1,23 +1,28 @@
 //! Native Cargo owns the mutable target. Only the promoter writes to Nix.
 use super::*;
+use crate::source::WorkspaceFiles;
+use memchr::memmem::Finder;
 use serde_json::Value;
 use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(in crate::stock_cargo) const WRAPPER: &str = "dyndrv-hybrid-rustc";
 pub(super) const DEPENDENCIES: &str = "hybrid-dependencies.json";
 pub(in crate::stock_cargo) const SYNCHRONOUS: &str = "CARGO_DYNDRV_HYBRID_SYNCHRONOUS";
+mod batch;
 mod dep_info;
 mod spool_invocation;
+pub(in crate::stock_cargo) use batch::{promote, prune_state};
 
 const SESSION: &str = "CARGO_DYNDRV_HYBRID_SESSION";
 const CONFIG: &str = "CARGO_DYNDRV_HYBRID_CONFIG";
 const TARGET: &str = "/build/.cargo-dyndrv-target";
 const DEP_ROOT: &str = "/build/.cargo-dyndrv-target/deps";
+const TRACKED_VIEW: &str = "CARGO_DYNDRV_HYBRID_TRACKED_VIEW";
 const GENERATED_OUT: &str = "/build/.cargo-dyndrv-target/generated-out";
-const BUILD_DIR: &str = "CARGO_DYNDRV_HYBRID_BUILD_DIR";
-const INTERMEDIATE_DIR: &str = "CARGO_DYNDRV_HYBRID_PHYSICAL_BUILD_DIR";
-const PHYSICAL_TARGET: &str = "CARGO_DYNDRV_HYBRID_PHYSICAL_TARGET";
+pub(in crate::stock_cargo) const BUILD_DIR: &str = "CARGO_DYNDRV_HYBRID_BUILD_DIR";
+pub(in crate::stock_cargo) const INTERMEDIATE_DIR: &str = "CARGO_DYNDRV_HYBRID_PHYSICAL_BUILD_DIR";
+pub(in crate::stock_cargo) const PHYSICAL_TARGET: &str = "CARGO_DYNDRV_HYBRID_PHYSICAL_TARGET";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +41,8 @@ pub(in crate::stock_cargo) struct Settings {
     omitted_prefixes: Vec<String>,
     #[serde(default)]
     included_names: BTreeSet<String>,
+    #[serde(default)]
+    allow_untracked_workspace: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -47,7 +54,7 @@ struct Source {
 
 #[derive(Deserialize, Serialize)]
 enum SourceKind {
-    Workspace { outputs: Vec<PathBuf> },
+    Workspace(WorkspaceFiles),
     Generated,
 }
 
@@ -55,6 +62,11 @@ pub(in crate::stock_cargo) struct SessionDirectory(PathBuf);
 
 impl Drop for SessionDirectory {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Ok(target) = CString::new(self.0.join("ws-tracked").as_os_str().as_bytes()) {
+            // SAFETY: the path is NUL terminated and belongs to this session.
+            unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -69,6 +81,7 @@ struct Promotion {
     #[serde(with = "spool_invocation")]
     invocation: Invocation,
     sources: Vec<Source>,
+    dependency_drvs: DependencyDrvs,
 }
 
 #[derive(Debug)]
@@ -93,7 +106,29 @@ impl std::fmt::Display for CompileFailed {
 
 impl std::error::Error for CompileFailed {}
 
-struct Origin;
+type Dependencies = BTreeMap<PathBuf, PathBuf>;
+
+#[derive(Deserialize, Serialize)]
+struct PendingUnit {
+    pid: u32,
+    session: PathBuf,
+    owner: StorePath,
+    dependencies: Dependencies,
+    drvs: DependencyDrvs,
+}
+
+enum Origin {
+    Store(StorePath, DependencyDrvs),
+    Spooled(StorePath, Dependencies, DependencyDrvs),
+}
+
+struct PendingFile(PathBuf);
+
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 fn stamp(path: &Path) -> io::Result<[i128; 5]> {
     let m = path.symlink_metadata()?;
@@ -179,6 +214,12 @@ impl Settings {
                 let Some(name) = name.to_str() else {
                     return false;
                 };
+                if Self::cargo_environment(name)
+                    || name.starts_with("CARGO_PKG_")
+                    || name.starts_with("CARGO_MANIFEST_")
+                {
+                    return false;
+                }
                 matches!(
                     name,
                     "PATH"
@@ -190,36 +231,37 @@ impl Settings {
                         | "LANG"
                         | "SOURCE_DATE_EPOCH"
                         | "EXTRA_MACOS_LIBS_FOR_GNU_GCC"
-                ) || [
-                    "LC_",
-                    "CARGO",
-                    "RUST",
-                    "CC",
-                    "CXX",
-                    "AR",
-                    "RANLIB",
-                    "LD",
-                    "NM",
-                    "STRIP",
-                    "OBJCOPY",
-                    "CFLAGS",
-                    "CXXFLAGS",
-                    "CPPFLAGS",
-                    "LDFLAGS",
-                    "PKG_CONFIG",
-                    "OPENSSL_",
-                    "PYO3_",
-                    "PYTHON",
-                    "CMAKE_",
-                    "BINDGEN_",
-                    "LIBCLANG_",
-                    "PROTOC",
-                    "DEP_",
-                    "NIX_",
-                    "SYMBOLICA_LICENSE",
-                ]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
+                ) || AMBIENT.contains(&name)
+                    || [
+                        "LC_",
+                        "CARGO",
+                        "RUST",
+                        "CC",
+                        "CXX",
+                        "AR",
+                        "RANLIB",
+                        "LD",
+                        "NM",
+                        "STRIP",
+                        "OBJCOPY",
+                        "CFLAGS",
+                        "CXXFLAGS",
+                        "CPPFLAGS",
+                        "LDFLAGS",
+                        "PKG_CONFIG",
+                        "OPENSSL_",
+                        "PYO3_",
+                        "PYTHON",
+                        "CMAKE_",
+                        "BINDGEN_",
+                        "LIBCLANG_",
+                        "PROTOC",
+                        "DEP_",
+                        "NIX_",
+                        "SYMBOLICA_LICENSE",
+                    ]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
                     || self.included_names.contains(name)
             })
             .collect()
@@ -248,16 +290,6 @@ impl Settings {
         let path = state.join(format!("session-{}-{unique}", process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let session = SessionDirectory(path);
-        // Values are needed only for equality checks, so keep hashes in the
-        // private session directory and never copy the snapshot to the store.
-        let snapshot: BTreeMap<_, _> = environment
-            .iter()
-            .filter_map(|(name, value)| {
-                name.to_str()
-                    .map(|name| (name, Backend::digest(value.as_bytes())))
-            })
-            .collect();
-        save(&session.0.join("environment.json"), &snapshot)?;
         command
             .env_clear()
             .envs(environment)
@@ -268,12 +300,65 @@ impl Settings {
         Ok(session)
     }
 
-    fn physical_source(&self, path: &Path) -> PathBuf {
-        if let Ok(relative) = path.strip_prefix(&self.logical_workspace) {
-            self.workspace.join(relative)
-        } else {
-            path.to_path_buf()
+    fn cargo_environment(name: &str) -> bool {
+        matches!(
+            name,
+            "CARGO_CRATE_NAME"
+                | "CARGO_BIN_NAME"
+                | "CARGO_PRIMARY_PACKAGE"
+                | "CARGO_MANIFEST_DIR"
+                | "CARGO_MANIFEST_PATH"
+                | "CARGO_MANIFEST_LINKS"
+                | "CARGO_PKG_VERSION"
+                | "CARGO_PKG_VERSION_MAJOR"
+                | "CARGO_PKG_VERSION_MINOR"
+                | "CARGO_PKG_VERSION_PATCH"
+                | "CARGO_PKG_VERSION_PRE"
+                | "CARGO_PKG_AUTHORS"
+                | "CARGO_PKG_NAME"
+                | "CARGO_PKG_DESCRIPTION"
+                | "CARGO_PKG_HOMEPAGE"
+                | "CARGO_PKG_REPOSITORY"
+                | "CARGO_PKG_LICENSE"
+                | "CARGO_PKG_LICENSE_FILE"
+                | "CARGO_PKG_RUST_VERSION"
+                | "CARGO_PKG_README"
+        ) || ["CARGO_BIN_EXE_", "CARGO_CFG_", "CARGO_FEATURE_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    }
+
+    pub(in crate::stock_cargo) fn workspace_files(
+        &self,
+        session: &SessionDirectory,
+        command: &mut Command,
+        outputs: &[PathBuf],
+        mounted: bool,
+    ) -> eyre::Result<()> {
+        command.env_remove(TRACKED_VIEW);
+        let Some(files) =
+            WorkspaceFiles::scan(&self.workspace, outputs, self.allow_untracked_workspace)?
+        else {
+            return Ok(());
+        };
+        if files.is_tracked() && files.clean {
+            #[cfg(target_os = "linux")]
+            {
+                if !mounted {
+                    let physical = self.workspace.metadata()?;
+                    let logical = self.logical_workspace.metadata()?;
+                    if (physical.dev(), physical.ino()) != (logical.dev(), logical.ino()) {
+                        bail!("hybrid workspace binding does not match its tracked source");
+                    }
+                    source_wrap::overlay::private_namespace()?;
+                }
+                let target = session.0.join("ws-tracked");
+                source_wrap::overlay::mount_overlay(&self.workspace, &target, &session.0)?;
+                files.mask(&target, Path::new(""))?;
+                command.env(TRACKED_VIEW, target);
+            }
         }
+        save(&session.0.join("workspace-files.json"), &files)
     }
 
     fn store_file(&self, path: &Path) -> eyre::Result<PathBuf> {
@@ -288,39 +373,27 @@ impl Settings {
 impl Source {
     fn view(path: &Path, kind: &SourceKind) -> eyre::Result<WorkspaceSource> {
         match kind {
-            SourceKind::Workspace { outputs } => WorkspaceSource::hybrid_workspace(path, outputs),
+            SourceKind::Workspace(files) => WorkspaceSource::hybrid_workspace(path, files),
             SourceKind::Generated => Ok(WorkspaceSource::generated_dir(path)),
         }
     }
 
-    fn workspace(settings: &Settings, state: &Path, session: &Path) -> eyre::Result<Self> {
-        let cached = session.join("workspace.json");
-        if let Ok(bytes) = fs::read(&cached) {
-            return Ok(serde_json::from_slice(&bytes)?);
+    fn workspace(
+        settings: &Settings,
+        state: &Path,
+        files: Option<&WorkspaceFiles>,
+    ) -> eyre::Result<Self> {
+        let files = files.ok_or_else(|| eyre::eyre!("missing hybrid workspace listing"))?;
+        if !files.unchanged(&settings.workspace)
+            || files.is_tracked() && std::env::var_os(TRACKED_VIEW).is_none()
+        {
+            bail!("workspace is not eligible for tracked-only compilation");
         }
-        let lock = state_lock(&session.join("workspace.lock"))?;
-        lock.lock()?;
-        if let Ok(bytes) = fs::read(&cached) {
-            return Ok(serde_json::from_slice(&bytes)?);
-        }
-        let outputs = [
-            "CARGO_TARGET_DIR",
-            BUILD_DIR,
-            INTERMEDIATE_DIR,
-            PHYSICAL_TARGET,
-            "CARGO_DYNDRV_STATE",
-        ]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(|path| settings.physical_source(Path::new(&path)))
-        .collect();
-        let source = Self::capture(
+        Self::capture(
             settings.workspace.clone(),
-            SourceKind::Workspace { outputs },
+            SourceKind::Workspace(files.clone().for_capture()),
             state,
-        )?;
-        save(&cached, &source)?;
-        Ok(source)
+        )
     }
 
     fn capture(path: PathBuf, kind: SourceKind, state: &Path) -> eyre::Result<Self> {
@@ -370,32 +443,100 @@ impl Origin {
         name.into()
     }
 
-    fn store(path: &Path) -> eyre::Result<StorePath> {
-        let body = fs::read(Self::sidecar(path))?;
-        let body = body
-            .strip_prefix(b"store:")
-            .ok_or_else(|| eyre::eyre!("local dependency"))?;
-        let mut records = body.splitn(2, |b| *b == b'\n');
-        let owner = Backend::store_path(Path::new(OsStr::from_bytes(records.next().unwrap())))?;
-        let receipt = records
-            .next()
-            .ok_or_else(|| eyre::eyre!("missing artifact stamp"))?;
-        // Check that Cargo hasn't replaced a copied artifact since delivery.
-        if serde_json::from_slice::<[i128; 5]>(receipt)? != stamp(path)? {
-            bail!("artifact was replaced");
-        }
-        Ok(owner)
+    fn read(path: &Path) -> eyre::Result<Self> {
+        let read = || -> eyre::Result<Self> {
+            let body = fs::read(Self::sidecar(path))?;
+            let mut records = body.splitn(2, |b| *b == b'\n');
+            let address = records.next().unwrap_or_default();
+            let receipt = records
+                .next()
+                .ok_or_else(|| eyre::eyre!("missing artifact stamp"))?;
+            let (owner, spooled) = if let Some(owner) = address.strip_prefix(b"store:") {
+                (owner, false)
+            } else if let Some(owner) = address.strip_prefix(b"spooled:") {
+                (owner, true)
+            } else {
+                bail!("local dependency");
+            };
+            let owner = Backend::store_path(Path::new(OsStr::from_bytes(owner)))?;
+            if spooled {
+                let (saved, dependencies, drvs): ([i128; 5], Dependencies, DependencyDrvs) =
+                    serde_json::from_slice(receipt)?;
+                if saved != stamp(path)? {
+                    bail!("artifact was replaced");
+                }
+                Ok(Self::Spooled(owner, dependencies, drvs))
+            } else {
+                let (saved, drvs): ([i128; 5], DependencyDrvs) = serde_json::from_slice(receipt)?;
+                if saved != stamp(path)? {
+                    bail!("artifact was replaced");
+                }
+                Ok(Self::Store(owner, drvs))
+            }
+        };
+        read().or_else(|error| Self::pending(path).ok_or(error))
     }
 
-    fn write(path: &Path, owner: Option<&StorePath>) -> eyre::Result<()> {
-        let mut bytes = b"local\n".to_vec();
-        if let Some(owner) = owner {
-            bytes = format!(
-                "store:{}\n",
+    fn pending_path(directory: &Path, stem: &[u8]) -> PathBuf {
+        directory.join(OsStr::from_bytes(
+            &[b".dyndrv-pending-", stem, b".json"].concat(),
+        ))
+    }
+
+    fn pending(path: &Path) -> Option<Self> {
+        let directory = path.parent()?;
+        let stem = path.file_stem()?.as_bytes();
+        let name = path.file_name()?;
+        let session = PathBuf::from(std::env::var_os(SESSION)?);
+        stamp(path).ok()?;
+        for stem in [Some(stem), stem.strip_prefix(b"lib")]
+            .into_iter()
+            .flatten()
+        {
+            let Ok(bytes) = fs::read(Self::pending_path(directory, stem)) else {
+                continue;
+            };
+            let Ok(unit) = serde_json::from_slice::<PendingUnit>(&bytes) else {
+                continue;
+            };
+            if unit.session != session || unit.pid <= 1 || unit.pid > i32::MAX as u32 {
+                continue;
+            }
+            let address = unit
+                .owner
+                .to_absolute_path(&StoreDir::default())
+                .join("artifacts")
+                .join(name);
+            // SAFETY: signal 0 only checks whether the positive PID is live.
+            if unsafe { libc::kill(unit.pid as i32, 0) } == 0
+                && unit.dependencies.get(&Path::new(DEP_ROOT).join(name)) == Some(&address)
+            {
+                return Some(Self::Spooled(unit.owner, unit.dependencies, unit.drvs));
+            }
+        }
+        None
+    }
+
+    fn write(path: &Path, origin: Option<&Self>) -> eyre::Result<()> {
+        let mut bytes = if let Some(origin) = origin {
+            let (prefix, owner) = match origin {
+                Self::Store(owner, _) => ("store", owner),
+                Self::Spooled(owner, ..) => ("spooled", owner),
+            };
+            format!(
+                "{prefix}:{}\n",
                 owner.to_absolute_path(&StoreDir::default()).display()
             )
-            .into_bytes();
-            serde_json::to_writer(&mut bytes, &stamp(path)?)?;
+            .into_bytes()
+        } else {
+            b"local\n".to_vec()
+        };
+        match origin {
+            Some(Self::Store(_, drvs)) => serde_json::to_writer(&mut bytes, &(stamp(path)?, drvs))?,
+            Some(Self::Spooled(_, dependencies, drvs)) => {
+                serde_json::to_writer(&mut bytes, &(stamp(path)?, dependencies, drvs))?
+            }
+            None => {}
         }
         atomic(&Self::sidecar(path), |tmp| Ok(fs::write(tmp, bytes)?))
     }
@@ -405,7 +546,7 @@ struct Rustc<'a> {
     program: &'a OsStr,
     args: &'a [OsString],
     out: PathBuf,
-    externs: BTreeMap<PathBuf, StorePath>,
+    externs: BTreeMap<PathBuf, Origin>,
     package: PathBuf,
     crate_name: &'a OsStr,
     extra: &'a [u8],
@@ -429,7 +570,7 @@ impl<'a> Rustc<'a> {
                 b"--crate-name" => crate_name = iter.next().map(OsString::as_os_str),
                 b"--extern" => {
                     if let Some((_, file)) = Self::extern_file(iter.next())? {
-                        externs.insert(file.to_path_buf(), Origin::store(file)?);
+                        externs.insert(file.to_path_buf(), Origin::read(file)?);
                     }
                 }
                 b"-L" => {
@@ -506,32 +647,53 @@ impl<'a> Rustc<'a> {
         Ok(Some((name, file)))
     }
 
-    fn dependencies(&self, settings: &Settings) -> eyre::Result<BTreeMap<PathBuf, PathBuf>> {
+    fn dependencies(&self, settings: &Settings) -> eyre::Result<(Dependencies, DependencyDrvs)> {
+        let mut drvs = BTreeMap::new();
         let mut files = BTreeMap::new();
         let mut loaded = BTreeSet::new();
-        for (file, owner) in &self.externs {
+        for (file, origin) in &self.externs {
+            let owner = match origin {
+                Origin::Store(owner, _) | Origin::Spooled(owner, ..) => owner,
+            };
             let root = owner.to_absolute_path(&StoreDir::default());
-            let physical = settings.store_file(&root)?;
             if loaded.insert(owner) {
-                let inherited: BTreeMap<PathBuf, PathBuf> =
-                    serde_json::from_slice(&fs::read(physical.join(DEPENDENCIES))?)?;
-                for (path, backing) in inherited {
-                    Self::merge(&mut files, path, backing)?;
-                }
-                for artifact in fs::read_dir(physical.join("artifacts"))? {
-                    let artifact = artifact?;
-                    if artifact.file_type()?.is_file()
-                        && matches!(
-                            artifact.path().extension().and_then(OsStr::to_str),
-                            Some("rlib" | "rmeta" | "so" | "dylib" | "dll")
-                        )
+                let provenance = match origin {
+                    Origin::Store(_, drvs) | Origin::Spooled(_, _, drvs) => drvs,
+                };
+                for (output, drv) in provenance {
+                    if drvs
+                        .insert(output.clone(), drv.clone())
+                        .is_some_and(|old| old != *drv)
                     {
-                        let name = artifact.file_name();
-                        Self::merge(
-                            &mut files,
-                            Path::new(DEP_ROOT).join(&name),
-                            root.join("artifacts").join(name),
-                        )?;
+                        bail!("conflicting dependency derivation identities");
+                    }
+                }
+                match origin {
+                    Origin::Spooled(_, dependencies, _) => {
+                        for (path, backing) in dependencies {
+                            Self::merge(&mut files, path.clone(), backing.clone())?;
+                        }
+                    }
+                    Origin::Store(..) => {
+                        let physical = settings.store_file(&root)?;
+                        let inherited: Dependencies =
+                            serde_json::from_slice(&fs::read(physical.join(DEPENDENCIES))?)?;
+                        for (path, backing) in inherited {
+                            Self::merge(&mut files, path, backing)?;
+                        }
+                        for artifact in fs::read_dir(physical.join("artifacts"))? {
+                            let artifact = artifact?;
+                            if artifact.file_type()?.is_file()
+                                && Self::extern_artifact(&artifact.path())
+                            {
+                                let name = artifact.file_name();
+                                Self::merge(
+                                    &mut files,
+                                    Path::new(DEP_ROOT).join(&name),
+                                    root.join("artifacts").join(name),
+                                )?;
+                            }
+                        }
                     }
                 }
             }
@@ -539,10 +701,155 @@ impl<'a> Rustc<'a> {
             if files.get(&Path::new(DEP_ROOT).join(name))
                 != Some(&root.join("artifacts").join(name))
             {
-                bail!("store compiler result does not own its extern");
+                bail!("compiler result does not own its extern");
             }
         }
-        Ok(files)
+        let owners = files
+            .values()
+            .map(|input| Backend::store_path(input))
+            .collect::<eyre::Result<BTreeSet<_>>>()?;
+        if owners.iter().any(|owner| !drvs.contains_key(owner)) {
+            bail!("missing dependency derivation identity");
+        }
+        drvs.retain(|output, _| owners.contains(output));
+        Ok((files, drvs))
+    }
+
+    fn extern_artifact(path: &Path) -> bool {
+        matches!(
+            path.extension().and_then(OsStr::to_str),
+            Some("rlib" | "rmeta" | "so" | "dylib" | "dll")
+        )
+    }
+
+    fn has_spooled_externs(&self) -> bool {
+        self.externs
+            .values()
+            .any(|origin| matches!(origin, Origin::Spooled(..)))
+    }
+
+    fn emits(&self, kind: &[u8]) -> bool {
+        self.args
+            .iter()
+            .filter_map(|arg| arg.as_bytes().strip_prefix(b"--emit="))
+            .flat_map(|emit| emit.split(|byte| *byte == b','))
+            .any(|emit| emit == kind)
+    }
+
+    fn artifact_names(&self) -> eyre::Result<BTreeSet<OsString>> {
+        let mut names = BTreeSet::new();
+        let mut add = |prefix: &[u8], suffix: &[u8]| {
+            names.insert(OsString::from_vec(
+                [prefix, self.crate_name.as_bytes(), self.extra, suffix].concat(),
+            ));
+        };
+        for emit in self
+            .args
+            .iter()
+            .filter_map(|arg| arg.as_bytes().strip_prefix(b"--emit="))
+            .flat_map(|emit| emit.split(|byte| *byte == b','))
+        {
+            match emit {
+                b"dep-info" => {
+                    add(b"", b".d");
+                }
+                b"metadata" => {
+                    add(b"lib", b".rmeta");
+                }
+                b"link" => {}
+                _ => bail!("unsupported compiler emit kind"),
+            }
+        }
+        if self.emits(b"link") {
+            let target = self
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--target")
+                .map(|pair| pair[1].to_string_lossy());
+            let windows = target
+                .as_ref()
+                .is_some_and(|target| target.contains("-windows"));
+            let apple = target
+                .as_ref()
+                .map_or(cfg!(target_vendor = "apple"), |target| {
+                    target.contains("-apple-")
+                });
+            let types: Vec<_> = self
+                .args
+                .windows(2)
+                .filter(|pair| pair[0] == "--crate-type")
+                .flat_map(|pair| pair[1].as_bytes().split(|byte| *byte == b','))
+                .collect();
+            let types = if types.is_empty() || self.args.iter().any(|arg| arg == "--test") {
+                vec![b"bin".as_slice()]
+            } else {
+                types
+            };
+            for kind in types {
+                match kind {
+                    b"bin" => {
+                        add(b"", if windows { b".exe" } else { b"" });
+                    }
+                    b"lib" | b"rlib" => {
+                        add(b"lib", b".rlib");
+                    }
+                    b"proc-macro" | b"dylib" | b"cdylib" if windows => {
+                        add(b"", b".dll");
+                    }
+                    b"proc-macro" | b"dylib" | b"cdylib" => {
+                        add(b"lib", if apple { b".dylib" } else { b".so" });
+                    }
+                    b"staticlib" if !windows => {
+                        add(b"lib", b".a");
+                    }
+                    _ => bail!("unsupported compiler crate type"),
+                }
+            }
+        }
+        if names.is_empty()
+            || names
+                .iter()
+                .any(|name| Path::new(name).file_name() != Some(name))
+        {
+            bail!("compiler has no supported outputs");
+        }
+        Ok(names)
+    }
+
+    fn pending_unit(
+        &self,
+        promotion: &Promotion,
+        owner: StorePath,
+        drvs: DependencyDrvs,
+        session: PathBuf,
+    ) -> eyre::Result<(PendingUnit, PendingFile)> {
+        let root = owner
+            .to_absolute_path(&StoreDir::default())
+            .join("artifacts");
+        let mut dependencies = promotion.invocation.dependencies.clone();
+        for name in self.artifact_names()? {
+            let artifact = Path::new(DEP_ROOT).join(&name);
+            if Self::extern_artifact(&artifact) {
+                Self::merge(&mut dependencies, artifact, root.join(&name))?;
+            }
+            match fs::remove_file(Origin::sidecar(&self.out.join(name))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let base = [self.crate_name.as_bytes(), self.extra].concat();
+        let path = Origin::pending_path(&self.out, &base);
+        let unit = PendingUnit {
+            pid: process::id(),
+            session,
+            owner,
+            dependencies,
+            drvs,
+        };
+        fs::create_dir_all(&self.out)?;
+        save(&path, &unit)?;
+        Ok((unit, PendingFile(path)))
     }
 
     fn merge(
@@ -624,7 +931,13 @@ impl<'a> Rustc<'a> {
         Ok(normalized)
     }
 
-    fn plan(&self, settings: &Settings, state: &Path, session: &Path) -> eyre::Result<Promotion> {
+    fn plan(
+        &self,
+        settings: &Settings,
+        state: &Path,
+        files: Option<&WorkspaceFiles>,
+    ) -> eyre::Result<Promotion> {
+        self.artifact_names()?;
         let cwd = std::env::current_dir()?;
         Backend::scratch(&self.package).or_else(|error| {
             if self.package.starts_with("/nix/store") {
@@ -642,11 +955,10 @@ impl<'a> Rustc<'a> {
         let builder = std::env::current_exe()?;
         let store_dir = StoreDir::default();
         Tool::bound(&store_dir, &builder)?;
-        let dependencies = self.dependencies(settings)?;
-        let args = self.arguments()?;
+        let (dependencies, dependency_drvs) = self.dependencies(settings)?;
+        let mut args = self.arguments()?;
         let target = PathBuf::from(TARGET);
         let output = CompilerOutput::from_args(&args, &target)?;
-        let incremental = incremental::State::from_args(&args, &target, &output)?;
         let mut sources = Vec::new();
         let (destination, input) =
             if let Some(input) = settings.package_store_inputs.get(&self.package) {
@@ -658,7 +970,7 @@ impl<'a> Rustc<'a> {
                 Backend::store_path(input)?;
                 (self.package.clone(), input.clone())
             } else if self.package.starts_with(&settings.logical_workspace) {
-                let source = Source::workspace(settings, state, session)?;
+                let source = Source::workspace(settings, state, files)?;
                 let input = source.expected.to_absolute_path(&store_dir);
                 sources.push(source);
                 (settings.logical_workspace.clone(), input)
@@ -668,6 +980,7 @@ impl<'a> Rustc<'a> {
                 (self.package.clone(), physical)
             };
         let mut trees = BTreeMap::from([(destination, input)]);
+        let mut script_environment = BTreeMap::new();
         if let Some(out) = std::env::var_os("OUT_DIR").map(PathBuf::from) {
             let physical = [
                 (BUILD_DIR, INTERMEDIATE_DIR),
@@ -684,6 +997,21 @@ impl<'a> Rustc<'a> {
             if out.canonicalize()? != out || physical.canonicalize()? != physical {
                 bail!("OUT_DIR must be a real directory in the owned build directory");
             }
+            let script_output = physical.parent().unwrap().join("output");
+            if let Ok(bytes) = fs::read(script_output) {
+                for line in bytes.split(|byte| *byte == b'\n') {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if let Some(pair) = line
+                        .strip_prefix(b"cargo:rustc-env=")
+                        .or_else(|| line.strip_prefix(b"cargo::rustc-env="))
+                        && let Some(index) = pair.iter().position(|byte| *byte == b'=')
+                    {
+                        script_environment
+                            .insert(pair[..index].to_vec(), pair[index + 1..].to_vec());
+                    }
+                }
+            }
+            args.push(format!("--remap-path-prefix={GENERATED_OUT}=/cargo-dyndrv-out").into());
             let source = Source::capture(physical, SourceKind::Generated, state)?;
             trees.insert(
                 PathBuf::from(GENERATED_OUT),
@@ -691,20 +1019,20 @@ impl<'a> Rustc<'a> {
             );
             sources.push(source);
         }
+        let incremental = incremental::State::from_args(&args, &target, &output)?;
         let mut inputs = settings
             .inputs
             .iter()
             .map(|path| Backend::store_path(path))
             .collect::<eyre::Result<BTreeSet<_>>>()?;
-        let snapshot: BTreeMap<String, String> =
-            serde_json::from_slice(&fs::read(session.join("environment.json"))?)?;
         let mut environment = Vec::new();
         for (name, value) in std::env::vars_os() {
             let name = name
                 .to_str()
                 .ok_or_else(|| eyre::eyre!("non-UTF8 environment name"))?;
             let included = settings.included_names.contains(name);
-            if settings.omitted_names.contains(name)
+            if AMBIENT.contains(&name)
+                || settings.omitted_names.contains(name)
                 || !included
                     && (OMITTED.contains(&name)
                         || settings
@@ -718,22 +1046,7 @@ impl<'a> Rustc<'a> {
             {
                 continue;
             }
-            let cargo_compiler = matches!(
-                name,
-                "CARGO_CRATE_NAME"
-                    | "CARGO_BIN_NAME"
-                    | "CARGO_PRIMARY_PACKAGE"
-                    | "CARGO_MANIFEST_LINKS"
-            ) || [
-                "CARGO_PKG_",
-                "CARGO_MANIFEST_",
-                "CARGO_BIN_EXE_",
-                "CARGO_CFG_",
-                "CARGO_FEATURE_",
-            ]
-            .iter()
-            .any(|prefix| name.starts_with(prefix));
-            if !cargo_compiler
+            if !Settings::cargo_environment(name)
                 && !matches!(
                     name,
                     "OUT_DIR"
@@ -743,9 +1056,9 @@ impl<'a> Rustc<'a> {
                         | "SOURCE_DATE_EPOCH"
                 )
                 && !included
-                && snapshot
-                    .get(name)
-                    .is_some_and(|old| *old == Backend::digest(value.as_bytes()))
+                && !script_environment
+                    .get(name.as_bytes())
+                    .is_some_and(|printed| printed == value.as_bytes())
             {
                 continue;
             }
@@ -762,16 +1075,16 @@ impl<'a> Rustc<'a> {
                 let build = std::env::var_os(BUILD_DIR);
                 let target = std::env::var_os("CARGO_TARGET_DIR");
                 value = std::env::join_paths(
-                    std::env::split_paths(OsStr::from_bytes(&value)).map(|path| {
+                    std::env::split_paths(OsStr::from_bytes(&value)).filter_map(|path| {
                         if path == self.out
                             || [build.as_deref(), target.as_deref()]
                                 .into_iter()
                                 .flatten()
                                 .any(|root| path.starts_with(Path::new(root)))
                         {
-                            PathBuf::from(DEP_ROOT)
+                            PathBuf::from(DEP_ROOT).into()
                         } else {
-                            path
+                            path.starts_with("/nix/store").then_some(path)
                         }
                     }),
                 )?
@@ -808,6 +1121,7 @@ impl<'a> Rustc<'a> {
                 dependencies,
             },
             sources,
+            dependency_drvs,
         })
     }
 
@@ -825,11 +1139,12 @@ impl<'a> Rustc<'a> {
         Ok(())
     }
 
-    fn deliver(&self, path: &Path, owner: &StorePath, invocation: &Invocation) -> eyre::Result<()> {
+    fn deliver(&self, path: &Path, origin: &Origin, invocation: &Invocation) -> eyre::Result<()> {
         if serde_json::from_slice::<i32>(&fs::read(path.join("status.json"))?)? != 0 {
             bail!("the cached compiler exited unsuccessfully");
         }
         let output = path.join("artifacts");
+        let expected = self.artifact_names()?;
         let mut artifacts = Vec::new();
         for entry in fs::read_dir(&output)? {
             let entry = entry?;
@@ -840,8 +1155,14 @@ impl<'a> Rustc<'a> {
             }
             artifacts.push(entry.path());
         }
-        if artifacts.is_empty() {
+        if expected
+            .iter()
+            .any(|name| !artifacts.iter().any(|path| path.file_name() == Some(name)))
+        {
             bail!("compiler result omitted artifacts");
+        }
+        if !safe_artifacts(&output)? {
+            return Err(CompileFailed.into());
         }
         for input in &artifacts {
             if input.extension() == Some(OsStr::new("d")) {
@@ -868,7 +1189,7 @@ impl<'a> Rustc<'a> {
                 }
                 Ok(())
             })?;
-            Origin::write(&target, Some(owner))?;
+            Origin::write(&target, Some(origin))?;
         }
         std::io::stdout().write_all(&stdout)?;
         std::io::stderr().write_all(&stderr)?;
@@ -896,19 +1217,29 @@ impl<'a> Rustc<'a> {
         Ok(())
     }
 
-    fn can_spool(&self) -> bool {
-        if !self.args.iter().any(|arg| arg == "--test")
-            || std::env::var_os("OUT_DIR").is_none_or(|out| out == GENERATED_OUT)
-        {
-            return true;
+    fn can_spool(&self, invocation: &Invocation) -> bool {
+        if !self.emits(b"dep-info") {
+            return false;
         }
-        // A test binary can use env!("OUT_DIR") at runtime. Its native
-        // dep-info identifies units that cannot use a sandbox-only path.
         let name = [self.crate_name.as_bytes(), self.extra, b".d"].concat();
         fs::read(self.out.join(OsStr::from_bytes(&name))).is_ok_and(|bytes| {
-            !bytes
+            bytes
                 .split(|b| *b == b'\n')
-                .any(|line| line.starts_with(b"# env-dep:OUT_DIR="))
+                .all(|line| match dep_info::environment(line) {
+                    Ok(None) => true,
+                    Ok(Some(dep)) if dep.name == b"OUT_DIR" => {
+                        !self.args.iter().any(|arg| arg == "--test")
+                    }
+                    Ok(Some(dep)) => {
+                        dep.value.as_deref()
+                            == invocation
+                                .environment
+                                .iter()
+                                .find(|(name, _)| *name == dep.name)
+                                .map(|(_, value)| value.as_slice())
+                    }
+                    Err(_) => false,
+                })
         })
     }
 
@@ -1031,6 +1362,20 @@ impl<'a> Rustc<'a> {
     }
 }
 
+const AMBIENT: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 const OMITTED: &[&str] = &[
     "HOME",
     "USER",
@@ -1062,170 +1407,67 @@ const CARGO_SESSION_ENVIRONMENT: &[&str] = &[
     "CARGO_BUILD_RUSTFLAGS",
 ];
 
-impl Promotion {
-    const MAX_ATTEMPTS: u8 = 2;
-
-    fn attempts(path: &Path) -> u8 {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(0)
-    }
-
-    fn exhausted(path: &Path) -> bool {
-        Self::attempts(path) >= Self::MAX_ATTEMPTS
-    }
-
-    fn recipe(&self) -> eyre::Result<CanonicalDrv> {
-        CanonicalDrv::new(&self.invocation, &self.builder, self.inputs.clone())
-    }
-
-    fn transport_key(&self) -> String {
-        Backend::digest(self.socket.as_os_str().as_bytes())
-    }
-
-    fn roots(&self, state: &Path) -> eyre::Result<PathBuf> {
-        let roots = state.join("promotion-roots").join(self.transport_key());
-        owned_directory(&roots)?;
-        Ok(roots)
-    }
-
-    async fn build(&self, roots: &Path) -> eyre::Result<StorePath> {
-        let recipe = self.recipe()?;
-        let store_dir = StoreDir::default();
-        let mut daemon = harmonia_store_remote::DaemonClientBuilder::new()
-            .set_store_dir(&store_dir)
-            .build_unix(&self.socket)
-            .await?
-            .handshake()
-            .await?;
-        if self.real_store != Path::new("/") {
-            let mut immutable = self.inputs.clone();
-            immutable.insert(Backend::store_path(&self.builder)?);
-            let compiler = Path::new(OsStr::from_bytes(&self.invocation.program));
-            immutable.insert(Backend::store_path(compiler)?);
-            for input in self.invocation.trees.values() {
-                let root = Backend::store_path(input)?;
-                if !self.sources.iter().any(|source| source.expected == root) {
-                    immutable.insert(root);
-                }
-            }
-            let mut missing = Vec::new();
-            for input in immutable {
-                if !daemon.is_valid_path(&input).await? {
-                    missing.push(input.to_absolute_path(&store_dir));
-                }
-            }
-            if !missing.is_empty() {
-                let status = Command::new(&self.nix)
-                    .args(["copy", "--to"])
-                    .arg(format!("unix://{}", self.socket.display()))
-                    .args(missing)
-                    .env(
-                        "NIX_CONFIG",
-                        "experimental-features = nix-command ca-derivations",
-                    )
-                    .env_remove("NIX_REMOTE")
-                    .status()?;
-                if !status.success() {
-                    bail!("could not import immutable inputs into the private store");
-                }
-            }
+pub(super) fn safe_artifacts(directory: &Path) -> eyre::Result<bool> {
+    let needle = GENERATED_OUT.as_bytes();
+    let search = Finder::new(needle);
+    let mut buf = vec![0; 128 * 1024 + needle.len()];
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            bail!("unsupported compiler artifact type");
         }
-        for source in &self.sources {
-            let nar = match Source::view(&source.path, &source.kind).and_then(|view| view.nar()) {
-                Ok(nar) => nar,
-                Err(error)
-                    if error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
-                {
-                    return Err(ChangedSource.into());
-                }
-                Err(error) => return Err(error),
-            };
-            if store::prepared_nar_path(&nar) != source.expected {
-                return Err(ChangedSource.into());
-            }
-            store::add_prepared_nar(&mut daemon, &nar).await?;
+        if entry.path().extension() == Some(OsStr::new("d")) {
+            continue;
         }
-        let expected = recipe
-            .expected_out
-            .clone()
-            .ok_or_else(|| eyre::eyre!("promotion requires an input-addressed output"))?;
-        let drv = recipe.register(&mut daemon).await?;
-        daemon.add_temp_root(&drv).await?;
-        let drv_path = drv.to_absolute_path(&store_dir);
-        let drv_root = roots.join(drv.to_base_path());
-        if let Err(error) = unix_fs::symlink(&drv_path, &drv_root)
-            && (error.kind() != ErrorKind::AlreadyExists || fs::read_link(&drv_root)? != drv_path)
+        let mut file = File::open(entry.path())?;
+        let mut carry = 0;
+        loop {
+            let read = file.read(&mut buf[carry..])?;
+            if read == 0 {
+                break;
+            }
+            let end = carry + read;
+            if search.find(&buf[..end]).is_some() {
+                return Ok(false);
+            }
+            carry = end.min(needle.len() - 1);
+            buf.copy_within(end - carry..end, 0);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn dependencies_built(dependencies: &Dependencies) -> eyre::Result<bool> {
+    let mut checked = BTreeSet::new();
+    for input in dependencies.values() {
+        let root = Backend::store_path(input)?.to_absolute_path(&StoreDir::default());
+        if checked.insert(root.clone())
+            && serde_json::from_slice::<i32>(&fs::read(root.join("status.json"))?)? != 0
         {
-            return Err(error.into());
+            return Ok(false);
         }
-        daemon.add_indirect_root(&drv_root.into_bytes()).await?;
-        let built = Command::new(&self.nix)
-            .args(["build", "--offline", "--store"])
-            .arg(format!("unix://{}", self.socket.display()))
-            .args(["--option", "substitute", "false", "--json", "--out-link"])
-            .arg(roots.join(format!("{}-out", drv.to_base_path())))
-            .arg(format!("{}^out", drv_path.display()))
-            .env(
-                "NIX_CONFIG",
-                "experimental-features = nix-command ca-derivations",
-            )
-            .env("NIX_USER_CONF_FILES", "")
-            .output()?;
-        if !built.status.success() {
-            bail!(
-                "Nix promotion failed: {}",
-                String::from_utf8_lossy(&built.stderr)
-            );
-        }
-        let result: serde_json::Value = serde_json::from_slice(&built.stdout)?;
-        let output = result[0]["outputs"]["out"]
-            .as_str()
-            .ok_or_else(|| eyre::eyre!("Nix did not return a promotion output"))?;
-        let output = Backend::store_path(Path::new(output))?;
-        if output != expected {
-            bail!("Nix realized a different compiler output address");
-        }
-        let status_path =
-            Path::new(output.to_absolute_path(&store_dir).as_os_str()).join("status.json");
-        let status_path = self.real_store.join(status_path.strip_prefix("/")?);
-        if serde_json::from_slice::<i32>(&fs::read(status_path)?)? != 0 {
-            return Err(CompileFailed.into());
-        }
-        Ok(output)
     }
+    Ok(true)
 }
 
 fn lookup(
     settings: &Settings,
     expected: &StorePath,
-    positive: &Path,
-) -> eyre::Result<Option<StorePath>> {
-    let status = settings
-        .store_file(&expected.to_absolute_path(&StoreDir::default()))?
-        .join("status.json");
-    if fs::metadata(status).is_err() {
-        return Ok(None);
-    }
-    if positive.is_file() {
-        return Ok(Some(expected.clone()));
+    deliver: impl FnOnce(&Path) -> eyre::Result<()>,
+) -> eyre::Result<bool> {
+    let result = settings.store_file(&expected.to_absolute_path(&StoreDir::default()))?;
+    if fs::metadata(result.join("status.json")).is_err() {
+        return Ok(false);
     }
     #[tokio::main(flavor = "current_thread")]
-    async fn verify(socket: &Path, path: &StorePath) -> eyre::Result<bool> {
-        store::verify_output(socket, path).await
+    async fn verify(
+        socket: &Path,
+        path: &StorePath,
+        deliver: impl FnOnce() -> eyre::Result<()>,
+    ) -> eyre::Result<bool> {
+        store::with_valid_output(socket, path, deliver).await
     }
-    if !verify(&settings.socket, expected)? {
-        return Ok(None);
-    }
-    if let Some(parent) = positive.parent()
-        && owned_directory(parent).is_ok()
-    {
-        let _ = save(positive, &());
-    }
-    Ok(Some(expected.clone()))
+    verify(&settings.socket, expected, || deliver(&result))
 }
 
 pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()> {
@@ -1249,49 +1491,94 @@ pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()
     {
         return Err(native.exec().into());
     }
+    let session = std::env::var_os(SESSION)
+        .map(PathBuf::from)
+        .ok_or_else(|| eyre::eyre!("missing hybrid session"))?;
+    let config =
+        std::env::var_os(CONFIG).ok_or_else(|| eyre::eyre!("missing hybrid configuration"))?;
+    let settings: Settings = serde_json::from_slice(&fs::read(config)?)?;
+    let workspace_files: Option<WorkspaceFiles> = fs::read(session.join("workspace-files.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let attempt = (|| -> eyre::Result<_> {
         let unit = Rustc::inspect(program, args)?;
         let state = state()?;
-        let config =
-            std::env::var_os(CONFIG).ok_or_else(|| eyre::eyre!("missing hybrid configuration"))?;
-        let settings: Settings = serde_json::from_slice(&fs::read(config)?)?;
-        let session =
-            std::env::var_os(SESSION).ok_or_else(|| eyre::eyre!("missing hybrid session"))?;
-        let promotion = unit.plan(&settings, &state, Path::new(&session))?;
+        let promotion = unit.plan(&settings, &state, workspace_files.as_ref())?;
         let recipe = promotion.recipe()?;
         let expected = recipe
             .expected_out
-            .as_ref()
             .ok_or_else(|| eyre::eyre!("lookup requires an input-addressed output"))?;
-        let positive = state
-            .join("valid-outputs")
-            .join(promotion.transport_key())
-            .join(recipe.path.to_base_path());
-        let deliver = |owner: &StorePath| {
-            let result = settings.store_file(&owner.to_absolute_path(&StoreDir::default()))?;
-            unit.deliver(&result, owner, &promotion.invocation)
+        let mut drvs = promotion.dependency_drvs.clone();
+        drvs.insert(
+            expected.clone(),
+            RecipeIdentity {
+                drv: recipe.path.clone(),
+                hash: *recipe
+                    .hash
+                    .expect("input-addressed recipe has a hash")
+                    .digest_bytes(),
+            },
+        );
+        let origin = Origin::Store(expected.clone(), drvs);
+        let deliver = |result: &Path| {
+            unit.deliver(result, &origin, &promotion.invocation)?;
+            promotion.renew_roots(&state, &recipe.path);
+            Ok(())
         };
-        if let Some(owner) = lookup(&settings, expected, &positive)? {
-            // Failed validation falls back to native without requeueing the
-            // same incompatible result.
-            deliver(&owner)?;
-            return Ok(None);
-        } else if std::env::var_os(SYNCHRONOUS).is_some() {
-            #[tokio::main(flavor = "current_thread")]
-            async fn build(promotion: &Promotion, roots: &Path) -> eyre::Result<StorePath> {
-                promotion.build(roots).await
+        if !unit.has_spooled_externs() {
+            if lookup(&settings, &expected, deliver)? {
+                return Ok(None);
             }
-            let lock = state_lock(&state.join("promote.lock"))?;
-            lock.lock_shared()?;
-            let owner = build(&promotion, &promotion.roots(&state)?)?;
-            deliver(&owner)?;
-            return Ok(None);
+            if std::env::var_os(SYNCHRONOUS).is_some() {
+                #[tokio::main(flavor = "current_thread")]
+                async fn build(promotion: &Promotion, roots: &Path) -> eyre::Result<StorePath> {
+                    promotion.build(roots).await
+                }
+                let lock = state_lock(&state.join("promote.lock"))?;
+                lock.lock_shared()?;
+                let owner = build(&promotion, &promotion.roots(&state)?)?;
+                if lookup(&settings, &owner, deliver)? {
+                    return Ok(None);
+                }
+                bail!("promoted result disappeared before delivery");
+            }
         }
-        Ok(Some((state, recipe.path, promotion, unit)))
+        let spool = state.join("spool");
+        let name = format!("{}-{}.json", promotion.transport_key(), recipe.path);
+        if Promotion::exhausted(&state.join("failed-promotions").join(&name)) {
+            bail!("promotion attempts exhausted");
+        }
+        owned_directory(&spool)?;
+        let Origin::Store(_, drvs) = origin else {
+            unreachable!()
+        };
+        let pending = unit.pending_unit(&promotion, expected, drvs, session.clone())?;
+        Ok(Some((spool.join(name), promotion, unit, pending)))
     })();
     if matches!(attempt, Ok(None)) {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    let tracked_view = if let Some(tracked) = std::env::var_os(TRACKED_VIEW) {
+        if workspace_files
+            .as_ref()
+            .is_some_and(|files| files.unchanged(&settings.workspace))
+        {
+            source_wrap::overlay::bind_for_command(
+                &mut native,
+                Path::new(&tracked),
+                &settings.logical_workspace,
+                &std::env::current_dir()?,
+            )?;
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+    #[cfg(not(target_os = "linux"))]
+    let tracked_view = true;
     if let Some(trace) = std::env::var_os("CARGO_DYNDRV_HYBRID_TRACE") {
         let _ = OpenOptions::new()
             .create(true)
@@ -1300,174 +1587,29 @@ pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()
             .and_then(|mut f| f.write_all(b"native\n"));
     }
     let status = native.status()?;
-    if status.success() {
-        Rustc::mark_local(args);
-        if let Ok(Some((state, key, promotion, unit))) = attempt {
-            let spool = state.join("spool");
-            let name = format!("{}-{key}.json", promotion.transport_key());
-            if !Promotion::exhausted(&state.join("failed-promotions").join(&name))
-                && unit.can_spool()
-                && owned_directory(&spool).is_ok()
-            {
-                let _ = save(&spool.join(name), &promotion);
+    Rustc::mark_local(args);
+    if let Ok(Some((record, promotion, unit, (pending, receipt)))) = attempt {
+        let workspace_unit = unit.package.starts_with(&settings.logical_workspace)
+            && !settings.package_store_inputs.contains_key(&unit.package);
+        let eligible_view = !workspace_unit
+            || tracked_view
+                && workspace_files
+                    .as_ref()
+                    .is_some_and(|files| files.unchanged(&settings.workspace));
+        if status.success()
+            && eligible_view
+            && unit.can_spool(&promotion.invocation)
+            && save(&record, &promotion).is_ok()
+        {
+            let origin = Origin::Spooled(pending.owner, pending.dependencies, pending.drvs);
+            for name in unit.artifact_names()? {
+                let path = unit.out.join(name);
+                let _ = Origin::write(&path, Some(&origin));
             }
         }
+        drop(receipt);
     }
     super::super::Session::exit(status)
-}
-
-fn prune(state: &Path) -> eyre::Result<()> {
-    const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-    const MAX_RECORDS: usize = 8192;
-
-    fn collect(directory: &Path, records: &mut Vec<(SystemTime, PathBuf)>) -> io::Result<()> {
-        match directory.symlink_metadata() {
-            Ok(info) if info.is_dir() => {}
-            Ok(_) => return Err(io::Error::other("promotion state is not a directory")),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            if entry.path().extension() == Some(OsStr::new("tmp")) {
-                continue;
-            }
-            let info = match entry.path().symlink_metadata() {
-                Ok(info) => info,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if info.is_dir() {
-                collect(&entry.path(), records)?;
-            } else {
-                records.push((info.modified()?, entry.path()));
-            }
-        }
-        Ok(())
-    }
-
-    let now = SystemTime::now();
-    for name in [
-        "promotion-roots",
-        "valid-outputs",
-        "source-signatures",
-        "failed-promotions",
-        "spool",
-    ] {
-        let mut records = Vec::new();
-        collect(&state.join(name), &mut records)?;
-        records.sort_unstable_by(|a, b| b.cmp(a));
-        for (index, (modified, path)) in records.into_iter().enumerate() {
-            if index >= MAX_RECORDS || now.duration_since(modified).is_ok_and(|age| age >= MAX_AGE)
-            {
-                match fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(in crate::stock_cargo) fn prune_state() -> eyre::Result<()> {
-    let state = state()?;
-    if !state.exists() {
-        return Ok(());
-    }
-    owned_directory(&state)?;
-    let lock = state_lock(&state.join("promote.lock"))?;
-    lock.lock()?;
-    prune(&state)
-}
-
-#[tokio::main(flavor = "current_thread")]
-pub(in crate::stock_cargo) async fn promote(arguments: &[OsString]) -> eyre::Result<()> {
-    if !arguments.is_empty() {
-        bail!("usage: cargo-dyndrv promote");
-    }
-    let state = state()?;
-    owned_directory(&state)?;
-    let spool = state.join("spool");
-    owned_directory(&spool)?;
-    let lock = state_lock(&state.join("promote.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(()),
-        Err(error) => return Err(error.into()),
-    }
-    prune(&state)?;
-    // SAFETY: only the standalone promoter's scheduling priority is changed.
-    unsafe { libc::nice(19) };
-    let failures = state.join("failed-promotions");
-    owned_directory(&failures)?;
-    let mut failed = 0;
-    let mut records = BTreeMap::new();
-    for entry in fs::read_dir(spool)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_file()
-            && matches!(
-                path.extension().and_then(OsStr::to_str),
-                Some("json" | "pending")
-            )
-        {
-            // A fresh submission supersedes a pending retry, but is still
-            // subject to the same attempt limit.
-            let pending = path.with_extension("pending");
-            if path == pending {
-                records.entry(pending).or_insert(path);
-            } else {
-                records.insert(pending, path);
-            }
-        }
-    }
-    for (path, queued) in records {
-        let failure = failures
-            .join(path.file_name().expect("spool record has a filename"))
-            .with_extension("json");
-        if queued != path {
-            fs::rename(queued, &path)?;
-        }
-        if Promotion::exhausted(&failure) {
-            fs::remove_file(&path)?;
-            continue;
-        }
-        let (result, invalid_record) = match serde_json::from_slice::<Promotion>(&fs::read(&path)?)
-        {
-            Ok(promotion) => (
-                async { promotion.build(&promotion.roots(&state)?).await }.await,
-                false,
-            ),
-            Err(error) => (Err(error.into()), true),
-        };
-        match result {
-            Ok(_) => {
-                fs::remove_file(&path)?;
-                let _ = fs::remove_file(failure);
-            }
-            Err(error) if error.is::<ChangedSource>() => fs::remove_file(&path)?,
-            Err(error) => {
-                failed += 1;
-                let attempts = if invalid_record || error.is::<CompileFailed>() {
-                    Promotion::MAX_ATTEMPTS
-                } else {
-                    Promotion::attempts(&failure) + 1
-                };
-                save(&failure, &attempts)?;
-                if attempts >= Promotion::MAX_ATTEMPTS {
-                    fs::remove_file(&path)?;
-                }
-                eprintln!("promotion {}: {error}", path.display());
-            }
-        }
-    }
-    prune(&state)?;
-    if failed != 0 {
-        bail!("{failed} promotion record(s) failed");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1485,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup_ignores_unrelated_positive_cache_payload() {
+    fn lookup_requires_live_daemon_for_present_output() {
         let temporary = temporary();
         let root = &temporary.0;
         let real_store = root.join("store-root");
@@ -1500,6 +1642,7 @@ mod tests {
             omitted_names: BTreeSet::new(),
             omitted_prefixes: Vec::new(),
             included_names: BTreeSet::new(),
+            allow_untracked_workspace: false,
         };
         let expected = store::prepared_nar_path(b"expected");
         let unrelated = store::prepared_nar_path(b"unrelated");
@@ -1507,15 +1650,10 @@ mod tests {
             |identity: &StorePath| real_store.join("nix/store").join(identity.to_base_path());
         fs::create_dir_all(path(&unrelated)).unwrap();
         fs::write(path(&unrelated).join("status.json"), b"0").unwrap();
-        let marker = root.join("positive");
-        save(&marker, &unrelated).unwrap();
-        assert!(lookup(&settings, &expected, &marker).unwrap().is_none());
+        assert!(!lookup(&settings, &expected, |_| panic!("unexpected delivery")).unwrap());
         fs::create_dir_all(path(&expected)).unwrap();
         fs::write(path(&expected).join("status.json"), b"0").unwrap();
-        assert_eq!(
-            lookup(&settings, &expected, &marker).unwrap(),
-            Some(expected)
-        );
+        assert!(lookup(&settings, &expected, |_| panic!("unexpected delivery")).is_err());
     }
 
     #[test]

@@ -27,6 +27,27 @@ import worker
 
 
 class WorkerPolicyTests(unittest.TestCase):
+    def test_hybrid_target_owns_cargo_target_arguments_before_the_separator(self):
+        runner = worker.Worker.__new__(worker.Worker)
+        runner.workspace = Path.cwd()
+        target = runner.workspace / "relative-target"
+        for flags in (
+            ["--target-dir", "relative-target"],
+            ["--target-dir=relative-target"],
+        ):
+            runner.arguments = ["run", *flags, "--", "--target-dir=runtime"]
+            self.assertEqual(
+                runner.hybrid_target(), (["run", "--", "--target-dir=runtime"], target)
+            )
+        for flags in (
+            ["--target-dir"],
+            ["--target-dir=.."],
+            ["--target-dir=a", "--target-dir=b"],
+        ):
+            runner.arguments = ["build", *flags]
+            with self.assertRaises(ValueError):
+                runner.hybrid_target()
+
     def test_source_overlay_defaults_to_false_and_accepts_booleans(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

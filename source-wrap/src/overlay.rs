@@ -4,7 +4,9 @@ use std::{
     ffi::{CString, c_char, c_int, c_ulong, c_void},
     fs, io,
     os::unix::ffi::OsStrExt,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 // Keep the standalone source helper std-only, as required by makeHelper.
@@ -12,6 +14,10 @@ unsafe extern "C" {
     fn unshare(flags: c_int) -> c_int;
     fn getuid() -> u32;
     fn getgid() -> u32;
+    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn chdir(path: *const c_char) -> c_int;
     fn mount(
         source: *const c_char,
         target: *const c_char,
@@ -26,6 +32,7 @@ const CLONE_NEWNS: c_int = 0x00020000;
 const MS_BIND: c_ulong = 4096;
 const MS_REC: c_ulong = 16384;
 const MS_PRIVATE: c_ulong = 262144;
+const O_WRONLY: c_int = 1;
 
 pub struct Mounts {
     root: PathBuf,
@@ -78,45 +85,9 @@ impl Mounts {
         self.next += 1;
         fs::create_dir(&state)?;
         let upper = state.join("upper");
-        let work = state.join("work");
         fs::create_dir(&upper)?;
-        fs::create_dir(&work)?;
         Materializer::prepare_upper(source, destination, &upper, writable)?;
-        // mount(2)'s option list uses commas and colons as delimiters. Reject
-        // ambiguous paths instead of allowing them to select another input.
-        let mut options = Vec::new();
-        for (prefix, path) in [
-            (b"lowerdir=".as_slice(), source),
-            (b",upperdir=", &upper),
-            (b",workdir=", &work),
-        ] {
-            let bytes = path.as_os_str().as_bytes();
-            if bytes.iter().any(|b| matches!(b, b',' | b':' | b'\\' | 0)) {
-                return Err(io::Error::other("unsupported overlay path delimiter"));
-            }
-            options.extend_from_slice(prefix);
-            options.extend_from_slice(bytes);
-        }
-        options.extend_from_slice(b",userxattr");
-        let options = CString::new(options)?;
-        let target = CString::new(destination.as_os_str().as_bytes())?;
-        fs::create_dir(destination)?;
-        // SAFETY: the option and target buffers live for the synchronous call.
-        // The private namespace was established by new; the lower input is
-        // immutable, and exclusively owned upper/work directories hold writes.
-        if unsafe {
-            mount(
-                c"overlay".as_ptr(),
-                target.as_ptr(),
-                c"overlay".as_ptr(),
-                0,
-                options.as_ptr().cast(),
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        mount_overlay(source, destination, &state)
     }
 
     pub(super) fn empty_directory(&mut self, destination: &Path) -> io::Result<()> {
@@ -136,28 +107,40 @@ impl Mounts {
     }
 }
 
-pub fn private_namespace() -> io::Result<()> {
-    if fs::read_dir("/proc/self/task")?.count() != 1 {
-        return Err(io::Error::other("overlay owner must be single-threaded"));
+pub fn mount_overlay(source: &Path, destination: &Path, state: &Path) -> io::Result<()> {
+    let upper = state.join("upper");
+    let work = state.join("work");
+    fs::create_dir_all(&upper)?;
+    fs::create_dir(&work)?;
+    // mount(2)'s option list uses commas and colons as delimiters. Reject
+    // ambiguous paths instead of allowing them to select another input.
+    let mut options = Vec::new();
+    for (prefix, path) in [
+        (b"lowerdir=".as_slice(), source),
+        (b",upperdir=", &upper),
+        (b",workdir=", &work),
+    ] {
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.iter().any(|b| matches!(b, b',' | b':' | b'\\' | 0)) {
+            return Err(io::Error::other("unsupported overlay path delimiter"));
+        }
+        options.extend_from_slice(prefix);
+        options.extend_from_slice(bytes);
     }
-    // SAFETY: these calls have no pointer arguments. unshare changes only
-    // this single-threaded builder's user and mount namespaces.
-    let (uid, gid) = unsafe { (getuid(), getgid()) };
-    if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNS) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))?;
-    fs::write("/proc/self/setgroups", "deny\n")?;
-    fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))?;
-    // MS_REC | MS_PRIVATE prevents propagation to any ancestor namespace.
-    // SAFETY: every non-null pointer refers to a live NUL-terminated string.
+    options.extend_from_slice(b",userxattr");
+    let options = CString::new(options)?;
+    let target = CString::new(destination.as_os_str().as_bytes())?;
+    fs::create_dir(destination)?;
+    // SAFETY: the option and target buffers live for the synchronous call.
+    // The private namespace was established by new; the lower input is
+    // immutable, and exclusively owned upper/work directories hold writes.
     if unsafe {
         mount(
-            std::ptr::null(),
-            c"/".as_ptr(),
-            std::ptr::null(),
-            MS_REC | MS_PRIVATE,
-            std::ptr::null(),
+            c"overlay".as_ptr(),
+            target.as_ptr(),
+            c"overlay".as_ptr(),
+            0,
+            options.as_ptr().cast(),
         )
     } != 0
     {
@@ -166,9 +149,108 @@ pub fn private_namespace() -> io::Result<()> {
     Ok(())
 }
 
+struct Namespace {
+    uid_map: Vec<u8>,
+    gid_map: Vec<u8>,
+}
+
+impl Namespace {
+    fn new() -> Self {
+        // SAFETY: these calls read process credentials without pointer arguments.
+        let (uid, gid) = unsafe { (getuid(), getgid()) };
+        Self {
+            uid_map: format!("{uid} {uid} 1\n").into_bytes(),
+            gid_map: format!("{gid} {gid} 1\n").into_bytes(),
+        }
+    }
+
+    fn write_map(path: &std::ffi::CStr, value: &[u8]) -> io::Result<()> {
+        // SAFETY: the path is NUL terminated. Opening the procfs map requires
+        // only O_WRONLY, with no mode argument.
+        let fd = unsafe { open(path.as_ptr(), O_WRONLY) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor is owned by this function and value is live.
+        let written = unsafe { write(fd, value.as_ptr().cast(), value.len()) };
+        let result = if written < 0 {
+            Err(io::Error::last_os_error())
+        } else if written as usize != value.len() {
+            Err(io::ErrorKind::WriteZero.into())
+        } else {
+            Ok(())
+        };
+        // SAFETY: fd was opened above and has no other owner.
+        unsafe { close(fd) };
+        result
+    }
+
+    fn enter(&self) -> io::Result<()> {
+        // SAFETY: unshare changes only the calling thread. The caller is a
+        // standalone launcher or the single-threaded child after fork.
+        if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNS) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Self::write_map(c"/proc/self/uid_map", &self.uid_map)?;
+        Self::write_map(c"/proc/self/setgroups", b"deny\n")?;
+        Self::write_map(c"/proc/self/gid_map", &self.gid_map)?;
+        // SAFETY: the mount propagation change stays inside this namespace.
+        if unsafe {
+            mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                MS_REC | MS_PRIVATE,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+pub fn private_namespace() -> io::Result<()> {
+    if fs::read_dir("/proc/self/task")?.count() != 1 {
+        return Err(io::Error::other("overlay owner must be single-threaded"));
+    }
+    Namespace::new().enter()
+}
+
+pub fn bind_for_command(
+    command: &mut Command,
+    source: &Path,
+    target: &Path,
+    cwd: &Path,
+) -> io::Result<()> {
+    let namespace = Namespace::new();
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    let cwd = CString::new(cwd.as_os_str().as_bytes())?;
+    // SAFETY: the child uses only syscalls and their errno after fork. All
+    // buffers come from the parent and remain live through the callback.
+    unsafe {
+        command.pre_exec(move || {
+            namespace.enter()?;
+            bind(&source, &target)?;
+            // The inherited cwd descriptor still refers to the original mount.
+            if chdir(cwd.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
 pub fn bind_directory(source: &Path, target: &Path) -> io::Result<()> {
     let source = CString::new(source.as_os_str().as_bytes())?;
     let target = CString::new(target.as_os_str().as_bytes())?;
+    bind(&source, &target)
+}
+
+fn bind(source: &std::ffi::CStr, target: &std::ffi::CStr) -> io::Result<()> {
     // SAFETY: both strings live through mount. Callers own a private mount namespace.
     if unsafe {
         mount(
@@ -183,4 +265,28 @@ pub fn bind_directory(source: &Path, target: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_for_command;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    #[test]
+    fn prepared_child_bind_rejects_nul_paths_before_forking() {
+        let mut command = Command::new("unused");
+        let invalid = Path::new(OsStr::from_bytes(b"/workspace\0suffix"));
+        assert!(
+            bind_for_command(
+                &mut command,
+                invalid,
+                Path::new("/build/source"),
+                Path::new("/")
+            )
+            .is_err()
+        );
+    }
 }

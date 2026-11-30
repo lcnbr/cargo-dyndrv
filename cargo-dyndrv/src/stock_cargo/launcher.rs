@@ -28,6 +28,8 @@ struct Layout {
     cargo: PathBuf,
     #[serde(default)]
     packages: Vec<Binding>,
+    #[serde(default)]
+    physical_target: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +43,35 @@ struct Workspace {
     workspace_root: PathBuf,
     build_directory: PathBuf,
     packages: Vec<Package>,
+}
+
+impl Workspace {
+    fn discover(
+        cargo: &Path,
+        workspace: &Path,
+        target: &Path,
+        vendor_config: Option<&Path>,
+        environment: &BTreeMap<OsString, OsString>,
+    ) -> eyre::Result<Self> {
+        let mut command = Command::new(cargo);
+        command.args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
+        if let Some(config) = vendor_config {
+            command.arg("--config").arg(config);
+        }
+        let output = command
+            .env_clear()
+            .envs(environment)
+            .env("CARGO_TARGET_DIR", target)
+            .current_dir(workspace)
+            .output()?;
+        if !output.status.success() {
+            bail!(
+                "Cargo could not locate its build directory: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
 }
 
 #[derive(Deserialize)]
@@ -89,27 +120,13 @@ impl BuildDirectory {
         {
             return Ok(saved);
         }
-        let output = Command::new(&layout.cargo)
-            .args([
-                "metadata",
-                "--format-version=1",
-                "--no-deps",
-                "--offline",
-                "--config",
-            ])
-            .arg(&layout.vendor_config)
-            .env_clear()
-            .envs(environment)
-            .env("CARGO_TARGET_DIR", target)
-            .current_dir(workspace)
-            .output()?;
-        if !output.status.success() {
-            bail!(
-                "Cargo could not locate its build directory: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let metadata: Workspace = serde_json::from_slice(&output.stdout)?;
+        let metadata = Workspace::discover(
+            &layout.cargo,
+            workspace,
+            target,
+            Some(&layout.vendor_config),
+            environment,
+        )?;
         if metadata.workspace_root != workspace {
             bail!("hybrid launcher requires the Cargo workspace root");
         }
@@ -153,7 +170,7 @@ impl BuildDirectory {
 
     fn physical(&self, layout: &Layout, target: &Path) -> eyre::Result<PathBuf> {
         if self.build_directory == target {
-            return Ok(layout.stage.join("target"));
+            return Ok(layout.physical_target());
         }
         let parent = self
             .build_directory
@@ -189,6 +206,12 @@ impl BuildDirectory {
 }
 
 impl Layout {
+    fn physical_target(&self) -> PathBuf {
+        self.physical_target
+            .clone()
+            .unwrap_or_else(|| self.stage.join("target"))
+    }
+
     #[cfg(target_os = "linux")]
     fn mount(
         &self,
@@ -214,8 +237,14 @@ impl Layout {
         let target = self.logical.join("target");
         let build = BuildDirectory::read(self, &workspace, &target, environment)?;
         let physical = build.physical(self, &target)?;
+        let physical_target = self.physical_target();
+        self.validate_target(&physical_target)?;
         let locks = self.lock_outputs(&physical, LockMode::Shared)?;
+        fs::create_dir_all(&physical_target)?;
         fs::create_dir_all(self.stage.join("target"))?;
+        if physical_target != self.stage.join("target") {
+            source_wrap::overlay::bind_directory(&physical_target, &target)?;
+        }
         build.bind(&physical, &target)?;
         Ok((build, physical, locks))
     }
@@ -228,10 +257,25 @@ impl Layout {
         bail!("hybrid workspace mounts require Linux")
     }
 
+    fn validate_target(&self, target: &Path) -> eyre::Result<()> {
+        if resolve_target_directory(target)? != target
+            || self.physical_workspace.starts_with(target)
+        {
+            bail!("hybrid target must be canonical and cannot contain the workspace");
+        }
+        Ok(())
+    }
+
+    fn lock_path(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".dyndrv.lock");
+        name.into()
+    }
+
     fn lock_outputs(&self, build: &Path, mode: LockMode) -> eyre::Result<Vec<File>> {
         let mut paths = [
             resolve_target_directory(build)?,
-            resolve_target_directory(&self.stage.join("target"))?,
+            resolve_target_directory(&self.physical_target())?,
         ];
         paths.sort();
         let mut locks = Vec::new();
@@ -241,8 +285,6 @@ impl Layout {
             }
             // The lock is adjacent to the physical directory and survives
             // clean. Distinct states or policies can share those intermediates.
-            let mut name = path.as_os_str().to_owned();
-            name.push(".dyndrv.lock");
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -253,7 +295,7 @@ impl Layout {
                 .truncate(false)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
-                .open(name)?;
+                .open(Self::lock_path(path))?;
             match mode {
                 LockMode::Shared => lock.lock_shared()?,
                 LockMode::Exclusive => lock.lock()?,
@@ -277,8 +319,10 @@ pub(super) fn clean(arguments: &[OsString]) -> eyre::Result<()> {
     let build: BuildDirectory =
         serde_json::from_slice(&fs::read(layout.stage.join("build-directory.json"))?)?;
     let physical = build.physical(&layout, &layout.logical.join("target"))?;
+    let target = layout.physical_target();
+    layout.validate_target(&target)?;
     let _locks = layout.lock_outputs(&physical, LockMode::Exclusive)?;
-    for path in [physical, layout.stage.join("target")] {
+    for path in [physical, target] {
         match fs::remove_dir_all(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -325,17 +369,40 @@ pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()>
     }
     let locks = if let Some(layout) = layout {
         let (build, physical_build, locks) = layout.mount(&environment)?;
+        let target = layout.physical_target();
+        let outputs = [
+            Layout::lock_path(&target),
+            Layout::lock_path(&physical_build),
+            target.clone(),
+            physical_build.clone(),
+            hybrid::state()?,
+        ];
+        settings.workspace_files(&session, &mut command, &outputs, true)?;
         command
             .current_dir(layout.logical.join("ws"))
             .env("CARGO_TARGET_DIR", layout.logical.join("target"))
-            .env("CARGO_DYNDRV_HYBRID_BUILD_DIR", build.build_directory)
-            .env("CARGO_DYNDRV_HYBRID_PHYSICAL_BUILD_DIR", physical_build)
-            .env(
-                "CARGO_DYNDRV_HYBRID_PHYSICAL_TARGET",
-                layout.stage.join("target"),
-            );
+            .env(hybrid::BUILD_DIR, build.build_directory)
+            .env(hybrid::INTERMEDIATE_DIR, physical_build)
+            .env(hybrid::PHYSICAL_TARGET, target);
         locks
     } else {
+        let target = env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+        let target = resolve_target_directory(&std::path::absolute(target)?)?;
+        command
+            .env("CARGO_TARGET_DIR", &target)
+            .env(hybrid::PHYSICAL_TARGET, &target);
+        let mut outputs = vec![target.clone(), hybrid::state()?];
+        let cargo = Path::new(program);
+        if cargo.file_name().is_some_and(|name| name == "cargo")
+            && let Ok(metadata) =
+                Workspace::discover(cargo, &env::current_dir()?, &target, None, &environment)
+        {
+            command
+                .env(hybrid::BUILD_DIR, &metadata.build_directory)
+                .env(hybrid::INTERMEDIATE_DIR, &metadata.build_directory);
+            outputs.push(metadata.build_directory);
+        }
+        settings.workspace_files(&session, &mut command, &outputs, false)?;
         Vec::new()
     };
     if !locks.is_empty() {

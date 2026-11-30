@@ -2,6 +2,7 @@
 """Qualify hybrid promotion against a real Linux system Nix daemon."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ class HybridQualification(unittest.TestCase):
         rustc = Path(shutil.which("rustc")).resolve()
         cc = Path(shutil.which("cc"))
         git = Path(shutil.which("git")).resolve()
+        jj = Path(shutil.which("jj")).resolve()
         bash = Path(shutil.which("bash")).resolve()
         nix = Path(shutil.which("nix")).resolve()
         with (
@@ -50,6 +52,9 @@ class HybridQualification(unittest.TestCase):
                 "CARGO_DYNDRV_HYBRID_TRACE": str(trace),
                 "CARGO_INCREMENTAL": "1",
                 "GITHUB_TOKEN": "super-secret-token",
+                "CARGO_PKG_CALLER_SECRET": "super-secret-token",
+                "SSH_AUTH_SOCK": "/nonexistent-agent-socket",
+                "NIX_ENFORCE_PURITY": "0",
                 "LANG": "C",
                 "RUSTC": str(rustc),
                 "RUSTFLAGS": f"-C linker={cc}",
@@ -93,20 +98,49 @@ class HybridQualification(unittest.TestCase):
                 )
                 if path.startswith("/nix/store/")
             )
+            promotion_tool = root / "nix-tool"
+            promotion_tool.mkdir()
+            (promotion_tool / "nix").symlink_to(nix)
+            realise_log = root / "realise.log"
+            nix_store = promotion_tool / "nix-store"
+            nix_store.write_text(
+                f"#!{bash}\n"
+                f"printf '%s\\n' \"$*\" >> '{realise_log}'\n"
+                f'exec "{nix.with_name("nix-store")}" "$@"\n'
+            )
+            nix_store.chmod(0o700)
             seed = uuid.uuid4().hex[:10]
             template = root / "template"
             template.mkdir()
             (template / "Cargo.toml").write_text(
-                '[workspace]\nresolver = "3"\nmembers = ["upstream", "app"]\n'
+                '[workspace]\nresolver = "3"\nmembers = ["probe", "upstream", "mid", "app"]\n'
             )
-            for package in ("upstream", "app"):
+            for package in ("probe", "upstream", "mid", "app"):
                 directory = template / package
                 (directory / "src").mkdir(parents=True)
                 manifest = f'[package]\nname = "{package}_{seed}"\nversion = "0.1.0"\nedition = "2024"\n'
-                if package == "app":
-                    manifest += f'[dependencies]\nupstream_{seed} = {{ path = "../upstream" }}\n'
+                if package == "probe":
+                    manifest += "[lib]\nproc-macro = true\n"
+                else:
+                    dependency = {
+                        "app": "mid",
+                        "mid": "upstream",
+                        "upstream": "probe",
+                    }[package]
+                    manifest += f'[dependencies]\n{dependency}_{seed} = {{ path = "../{dependency}" }}\n'
                 (directory / "Cargo.toml").write_text(manifest)
-            upstream = "pub fn number() -> u32 { 42 }\n"
+            (template / "probe/src/lib.rs").write_text(
+                """extern crate proc_macro;
+#[proc_macro]
+pub fn optional(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    std::path::Path::new("optional.txt").exists().to_string().parse().unwrap()
+}
+"""
+            )
+            upstream = f"""pub fn number() -> u32 {{ 42 }}
+pub const OPTIONAL: bool = probe_{seed}::optional!();
+"""
+            lightweight_upstream = upstream
             if self.benchmark:
                 upstream += "".join(
                     f"pub fn piece_{i}(x: u64) -> u64 {{ "
@@ -115,14 +149,19 @@ class HybridQualification(unittest.TestCase):
                     for i in range(12_000)
                 )
             (template / "upstream/src/lib.rs").write_text(upstream)
+            (template / "mid/src/lib.rs").write_text(
+                f"pub fn number() -> u32 {{ upstream_{seed}::number() }}\npub use upstream_{seed}::OPTIONAL;\n"
+            )
             (template / "assets").mkdir()
             (template / "assets/data.txt").write_text(seed)
             (template / "app/build.rs").write_text(
                 f"""fn main() {{
     assert!(std::env::var_os("GITHUB_TOKEN").is_none());
+    assert!(std::env::var_os("CARGO_PKG_CALLER_SECRET").is_none());
+    assert!(std::env::var_os("SSH_AUTH_SOCK").is_some());
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::create_dir_all(out.join("target")).unwrap();
-    std::fs::write(out.join("target/generated.rs"), "const GENERATED: u32 = 42;").unwrap();
+    std::fs::write(out.join("target/generated.rs"), "fn generated() -> u32 {{ Some(42).unwrap() }}").unwrap();
     println!("cargo:rustc-env=HYBRID_TAG={seed}");
 }}
 """
@@ -130,7 +169,8 @@ class HybridQualification(unittest.TestCase):
             downstream = f"""include!(concat!(env!("OUT_DIR"), "/target/generated.rs"));
 const ASSET: &str = include_str!("../../assets/data.txt");
 fn main() {{
-    assert_eq!(upstream_{seed}::number(), GENERATED);
+    assert_eq!(mid_{seed}::number(), generated());
+    assert!(!mid_{seed}::OPTIONAL);
     assert_eq!(ASSET, env!("HYBRID_TAG"));
     assert_eq!(ASSET, include_str!("../../assets/more data.txt"));
 }}
@@ -141,18 +181,34 @@ fn generated_file_is_local() {{
 }}
 """
             (template / "app/src/main.rs").write_text(downstream)
-            (template / ".gitignore").write_text("/ignored-file\n")
-            subprocess.run([git, "init", "-q", template], check=True)
-            subprocess.run([git, "-C", template, "add", "."], check=True)
+            (template / ".gitignore").write_text(
+                "/ignored-file\n/.env\n/result\n/target\n/tests/artifacts\n/.cargo/config\n/optional.txt\n"
+            )
+            (template / ".cargo").mkdir()
+            (template / ".cargo/config.toml").write_text("[build]\n")
             (template / "assets/more data.txt").write_text(seed)
+            (template / "optional.txt").touch()
             (template / ".env").write_text("never-publish-this-file")
             (template / "ignored-file").write_text("never-publish-this-file")
+            (template / "tests/artifacts").mkdir(parents=True)
+            (template / "tests/artifacts/blob.bin").write_bytes(
+                b"never-publish-this-file"
+            )
             (template / "result").symlink_to("nonexistent")
+            subprocess.run(
+                [cargo, "generate-lockfile", "--offline"],
+                cwd=template,
+                env=environment,
+                check=True,
+            )
+            subprocess.run([git, "init", "-q", template], check=True)
+            subprocess.run([git, "-C", template, "add", "."], check=True)
             socket_path = "/nix/var/nix/daemon-socket/socket"
 
-            def prepare(name):
-                workspace = root / name
-                shutil.copytree(template, workspace, symlinks=True)
+            def prepare(name, *, existing=None):
+                workspace = existing or root / name
+                if existing is None:
+                    shutil.copytree(template, workspace, symlinks=True)
                 stage = root / f"{name}-stage"
                 for subdir in ("ws", "target"):
                     (stage / subdir).mkdir(parents=True)
@@ -163,7 +219,7 @@ fn generated_file_is_local() {{
                         {
                             "socket": socket_path,
                             "real_store": "/",
-                            "nix": str(nix),
+                            "nix": str(promotion_tool / "nix"),
                             "workspace": str(workspace),
                             "logical_workspace": str(logical / "ws"),
                             "inputs": [],
@@ -218,7 +274,7 @@ fn generated_file_is_local() {{
                     cwd=cwd,
                     text=True,
                     capture_output=True,
-                    timeout=60,
+                    timeout=180,
                     check=False,
                 )
                 elapsed = time.monotonic() - started
@@ -231,7 +287,13 @@ fn generated_file_is_local() {{
             adapter = root / "rustc-presentation"
             adapter.write_text(
                 f"#!{bash}\n"
+                'previous=""\n'
                 'for argument in "$@"; do\n'
+                f'  if [[ "$previous" == --crate-name && "$argument" == app_{seed} '
+                '&& -n "$CARGO_DYNDRV_TEST_MUTATE" ]]; then\n'
+                '    printf "\\n// changed during the Cargo invocation\\n" >> "$CARGO_DYNDRV_TEST_MUTATE"\n'
+                "  fi\n"
+                '  previous="$argument"\n'
                 '  if [[ "$argument" == --out-dir ]]; then\n'
                 '    exec "$CARGO_DYNDRV_TEST_WRAPPER" "$@" '
                 '--diagnostic-width "$CARGO_DYNDRV_TEST_WIDTH"\n'
@@ -264,13 +326,16 @@ fn generated_file_is_local() {{
                     *command,
                 ]
 
-            def build(label, fixture, *args, width=80, canonical=False):
+            def build(
+                label, fixture, *args, width=80, canonical=False, env=environment
+            ):
                 trace.write_text("")
                 result = run(
                     label,
                     launch(
                         fixture, launch_cargo, str(width), *args, canonical=canonical
                     ),
+                    env=env,
                 )
                 if "--message-format=json" in args:
                     messages = [json.loads(line) for line in result.stdout.splitlines()]
@@ -285,17 +350,16 @@ fn generated_file_is_local() {{
             self.assertIn("native", calls)
             if not self.benchmark:
                 self.assertLess(elapsed, 3)
-            run("promote upstream", [self.driver, "promote"])
-            self.assertFalse(list((state / "spool").glob("*.json")))
-
-            cascade = prepare("cascade")
-            _, calls = build("mixed store + local", cascade, *build_json)
-            self.assertEqual(calls.count("native"), 1, calls)
-            run("promote downstream", [self.driver, "promote"])
+            self.assertEqual(calls.count("native"), 5, calls)
+            self.assertEqual(len(list((state / "spool").glob("*.json"))), 5)
+            run("native proc-macro parity", [first[1] / "target/debug" / f"app_{seed}"])
+            run("promote complete DAG", [self.driver, "promote"])
+            self.assertEqual(len(realise_log.read_text().splitlines()), 1)
+            self.assertFalse(list((state / "spool").iterdir()))
 
             runtime_roots = state / "promotion-roots"
             derivations = list(runtime_roots.glob("*/*.drv"))
-            self.assertEqual(len(derivations), 3)
+            self.assertEqual(len(derivations), 5)
             for drv in derivations:
                 derivation_json = json.loads(
                     subprocess.check_output([nix, "derivation", "show", drv.resolve()])
@@ -314,6 +378,8 @@ fn generated_file_is_local() {{
                 request = json.loads(request_file.read_bytes())
                 serialized_env = {bytes(k): bytes(v) for k, v in request["environment"]}
                 self.assertNotIn(b"GITHUB_TOKEN", serialized_env)
+                self.assertNotIn(b"SSH_AUTH_SOCK", serialized_env)
+                self.assertNotIn(b"CARGO_PKG_CALLER_SECRET", serialized_env)
                 self.assertNotIn(
                     b"super-secret-token", b"\n".join(serialized_env.values())
                 )
@@ -327,19 +393,91 @@ fn generated_file_is_local() {{
                 self.assertEqual(
                     workspace_input.joinpath("assets/data.txt").read_text(), seed
                 )
+                self.assertTrue(
+                    workspace_input.joinpath(".cargo/config.toml").is_file()
+                )
+                self.assertFalse(
+                    workspace_input.joinpath("tests/artifacts/blob.bin").exists()
+                )
+                self.assertFalse(workspace_input.joinpath("secret.txt").exists())
                 self.assertFalse(workspace_input.joinpath(".env").exists())
                 self.assertFalse(workspace_input.joinpath("ignored-file").exists())
                 self.assertFalse(workspace_input.joinpath("result").is_symlink())
 
             consumer = prepare("consumer with spaces")
-            # Force the consumer through the daemon rather than the producer's
-            # positive lookup cache.
-            shutil.rmtree(state / "valid-outputs")
+            old = time.time() - 3600
+            for root_link in runtime_roots.glob("*/*"):
+                os.utime(root_link, (old, old), follow_symlinks=False)
+            self.assertFalse((state / "valid-outputs").exists())
             _, calls = build("fresh store hits", consumer, *build_json)
             self.assertGreaterEqual(calls.count("wrapper"), 2)
             self.assertNotIn("native", calls)
+            self.assertTrue(
+                all(link.lstat().st_mtime > old for link in runtime_roots.glob("*/*"))
+            )
+            run(
+                "promoted proc-macro parity",
+                [consumer[1] / "target/debug" / f"app_{seed}"],
+            )
             _, calls = build("warm store hits", consumer, *build_json)
             self.assertEqual(calls, [])
+            main = prepare("colocated")
+            jj_fixture = [jj, "--config", "snapshot.max-new-file-size=4194304"]
+            subprocess.run(
+                [*jj_fixture, "git", "init", "--colocate"], cwd=main[0], check=True
+            )
+            subprocess.run(
+                [*jj_fixture, "describe", "-m", "tracked"], cwd=main[0], check=True
+            )
+            feature = root / "jj-feature"
+            subprocess.run(
+                [*jj_fixture, "workspace", "add", "--revision", "@", feature],
+                cwd=main[0],
+                check=True,
+            )
+            ignored = feature / "tests/artifacts/blob.bin"
+            ignored.parent.mkdir(parents=True)
+            ignored.write_bytes(b"ignored-jj-artifact")
+            non_colocated = prepare("non-colocated", existing=feature)
+            self.assertTrue((feature / ".jj").is_dir())
+            self.assertFalse((feature / ".git").exists())
+            self.assertTrue((feature / ".cargo/config.toml").is_file())
+            self.assertEqual((feature / "upstream/src/lib.rs").read_text(), upstream)
+            for label, fixture in [
+                ("colocated hits", main),
+                ("non-colocated hits", non_colocated),
+            ]:
+                _, calls = build(label, fixture, *build_json)
+                self.assertNotIn("native", calls)
+            (feature / "secret.txt").write_text("untracked-jj-secret")
+            run("clean JJ target", [self.driver, "hybrid-clean", non_colocated[3]])
+            _, calls = build(
+                "untracked JJ files stay local", non_colocated, *build_json
+            )
+            self.assertEqual(calls.count("native"), 5, calls)
+            self.assertFalse(list((state / "spool").iterdir()))
+
+            nested_repo = root / "nested-git"
+            nested = nested_repo / "workspace"
+            shutil.copytree(
+                template, nested, symlinks=True, ignore=shutil.ignore_patterns(".git")
+            )
+            subprocess.run([git, "init", "-q", nested_repo], check=True)
+            subprocess.run([git, "add", "workspace"], cwd=nested_repo, check=True)
+            nested_fixture = prepare("nested-git", existing=nested)
+            _, calls = build("nested Git workspace hits", nested_fixture, *build_json)
+            self.assertNotIn("native", calls)
+
+            separate = prepare("explicit-target")
+            physical_target = separate[0] / "target"
+            target_layout = json.loads(separate[3].read_text())
+            target_layout["physical_target"] = str(physical_target)
+            separate[3].write_text(json.dumps(target_layout))
+            _, calls = build("explicit target store hits", separate, *build_json)
+            self.assertNotIn("native", calls)
+            self.assertTrue((physical_target / "debug" / f"app_{seed}").is_file())
+            self.assertFalse((separate[1] / "target/debug").exists())
+
             dep_info = [
                 path.read_text() for path in intermediates(consumer).rglob("*.d")
             ]
@@ -354,14 +492,42 @@ fn generated_file_is_local() {{
             _, calls = build("downstream edit", consumer, "run", "-q")
             self.assertEqual(calls.count("native"), 1, calls)
 
+            run("promote edited DAG", [self.driver, "promote"])
+
+            # Keep the timed DAG and the Cargo baseline at benchmark scale.
+            # The remaining regressions use the same graph with small sources.
+            benchmark_upstream = upstream
+            upstream = lightweight_upstream
+            (template / "upstream/src/lib.rs").write_text(upstream)
+
+            mutation = prepare("mutation")
+            source = mutation[0] / "app/src/main.rs"
+            source.write_text(downstream + "\n// distinct source before build\n")
+            _, calls = build(
+                "tracked edit during one build",
+                mutation,
+                *build_json,
+                env=environment | {"CARGO_DYNDRV_TEST_MUTATE": str(source)},
+            )
+            self.assertIn("changed during the Cargo invocation", source.read_text())
+            workspace_inputs = {
+                json.loads(record.read_text())["invocation"]["trees"][
+                    str(logical / "ws")
+                ]
+                for record in (state / "spool").glob("*.json")
+            }
+            self.assertEqual(len(workspace_inputs), 2, workspace_inputs)
+            run("discard changed-source DAG", [self.driver, "promote"])
+            self.assertFalse(list((state / "spool").iterdir()))
+
             stale = prepare("stale")
             stale_source = stale[0] / "upstream/src/lib.rs"
-            stale_source.write_text("pub fn number() -> u32 { 40 + 2 }\n")
+            stale_source.write_text(upstream.replace("{ 42 }", "{ 40 + 2 }"))
             _, calls = build(
                 "stale source miss", stale, "check", "-p", f"upstream_{seed}"
             )
             self.assertIn("native", calls)
-            stale_source.write_text("pub fn number() -> u32 { 50 - 8 }\n")
+            stale_source.write_text(upstream.replace("{ 42 }", "{ 50 - 8 }"))
             run("skip changed source", [self.driver, "promote"])
             self.assertFalse(list((state / "spool").iterdir()))
             _, calls = build(
@@ -369,7 +535,7 @@ fn generated_file_is_local() {{
             )
             self.assertIn("native", calls)
             run("promote same-size edit", [self.driver, "promote"])
-            stale_source.write_text("pub fn number() -> u32 { 60 - 9 }\n")
+            stale_source.write_text(upstream.replace("{ 42 }", "{ 60 - 9 }"))
             _, calls = build(
                 "rapid same-size edit miss", stale, "check", "-p", f"upstream_{seed}"
             )
@@ -379,7 +545,7 @@ fn generated_file_is_local() {{
             # A true miss must leave a listening socket untouched.
             no_ipc = prepare("no-ipc")
             (no_ipc[0] / "upstream/src/lib.rs").write_text(
-                "pub fn number() -> u32 { 6 * 7 }\n"
+                upstream.replace("{ 42 }", "{ 6 * 7 }")
             )
             server_path = root / "miss.sock"
             with socket.socket(socket.AF_UNIX) as server:
@@ -397,7 +563,7 @@ fn generated_file_is_local() {{
                     server.accept()
             # The pending record retries a transient transport failure once.
             run("first transient failure", [self.driver, "promote"], expected=1)
-            self.assertEqual(len(list((state / "spool").glob("*.pending"))), 1)
+            self.assertEqual(len(list((state / "spool").glob("*.pending"))), 2)
             run("second transient failure", [self.driver, "promote"], expected=1)
             self.assertFalse(list((state / "spool").iterdir()))
             run("exhausted promotion", [self.driver, "promote"])
@@ -414,24 +580,89 @@ fn generated_file_is_local() {{
             self.assertIn("native", calls)
             self.assertFalse(list((state / "spool").iterdir()))
 
-            local_only = prepare("local-only")
-            local_source = (
-                upstream + 'pub const LOCAL_ONLY: &str = include_str!("../../.env");\n'
+            untracked = prepare("untracked")
+            (untracked[0] / "secret.txt").write_text(seed)
+            (untracked[0] / "upstream/src/lib.rs").write_text(
+                upstream
+                + 'pub const TRACKING: &str = include_str!("../../secret.txt");\n'
             )
-            (local_only[0] / "upstream/src/lib.rs").write_text(local_source)
             unit = ("check", "-p", f"upstream_{seed}")
-            _, calls = build("deterministic failure native", local_only, *unit)
+            _, calls = build("untracked dependency stays local", untracked, *unit)
+            self.assertIn("native", calls)
+            self.assertFalse(list((state / "spool").iterdir()))
+
+            leak = prepare("out-dir-escape")
+            leak_source = downstream.replace(
+                "fn main() {",
+                """pub const LEAK: &str = env!("OUT_DIR");
+fn main() {
+    assert!(std::path::Path::new(LEAK).is_dir());""",
+            )
+            (leak[0] / "app/src/main.rs").write_text(leak_source)
+            _, calls = build("OUT_DIR escape native", leak, "run", "-q")
+            self.assertIn("native", calls)
+            failed = run("reject OUT_DIR escape", [self.driver, "promote"], expected=1)
+            self.assertIn("compiler failed in the promotion sandbox", failed.stderr)
+            self.assertFalse(list((state / "spool").iterdir()))
+            leak_retry = prepare("out-dir-escape-retry")
+            (leak_retry[0] / "app/src/main.rs").write_text(leak_source)
+            _, calls = build("OUT_DIR escape stays native", leak_retry, "run", "-q")
+            self.assertEqual(calls.count("native"), 1, calls)
+            self.assertFalse(list((state / "spool").iterdir()))
+
+            library = prepare("out-dir-library-escape")
+            lib = library[0] / "app/src/lib.rs"
+            lib.write_text('pub const LEAK: &str = env!("OUT_DIR");\n')
+            subprocess.run([git, "add", "app/src/lib.rs"], cwd=library[0], check=True)
+            (library[0] / "app/src/main.rs").write_text(
+                downstream.replace(
+                    "fn main() {",
+                    f"""fn main() {{
+    assert!(std::path::Path::new(app_{seed}::LEAK).is_dir());""",
+                )
+            )
+            _, calls = build("library OUT_DIR escape native", library, "run", "-q")
             self.assertIn("native", calls)
             failed = run(
-                "deterministic failure promotion", [self.driver, "promote"], expected=1
+                "discard dependents of escaping library",
+                [self.driver, "promote"],
+                expected=1,
             )
             self.assertIn("compiler failed in the promotion sandbox", failed.stderr)
             self.assertFalse(list((state / "spool").iterdir()))
-            local_retry = prepare("local-only-retry")
-            (local_retry[0] / "upstream/src/lib.rs").write_text(local_source)
-            _, calls = build("deterministic failure fallback", local_retry, *unit)
+
+            env_config = prepare("config-env")
+            subprocess.run(
+                [git, "rm", "--cached", ".cargo/config.toml"],
+                cwd=env_config[0],
+                check=True,
+            )
+            with (env_config[0] / ".gitignore").open("a") as ignore:
+                ignore.write("/.cargo/config.toml\n")
+            (env_config[0] / ".cargo/config.toml").write_text(
+                '[env]\nSECRET_CFG = "topsecret"\n'
+            )
+            (env_config[0] / "upstream/src/lib.rs").write_text(
+                upstream + 'pub const SECRET: &str = env!("SECRET_CFG");\n'
+            )
+            _, calls = build("Cargo config environment stays local", env_config, *unit)
             self.assertIn("native", calls)
-            self.assertFalse(list((state / "spool").iterdir()))
+            pending = list((state / "spool").glob("*.json"))
+            self.assertEqual(len(pending), 1)
+            compiler_environment = json.loads(pending[0].read_text())["invocation"][
+                "environment"
+            ]
+            self.assertNotIn(
+                b"SECRET_CFG",
+                [base64.b64decode(name) for name, _ in compiler_environment],
+            )
+            config_input = Path(
+                json.loads(pending[0].read_text())["invocation"]["trees"][
+                    str(logical / "ws")
+                ]
+            )
+            run("promote eligible Cargo config dependency", [self.driver, "promote"])
+            self.assertFalse((config_input / ".cargo/config.toml").exists())
 
             env_source = (
                 upstream + 'pub const LOCALE: Option<&str> = option_env!("LANG");\n'
@@ -448,15 +679,11 @@ fn generated_file_is_local() {{
             self.assertFalse(list((state / "spool").iterdir()))
 
             sync = prepare("synchronous")
-            shutil.rmtree(sync[0] / ".git")
-            (sync[0] / "ignored-file").unlink()
             sync_source = sync[0] / "upstream/src/lib.rs"
-            sync_source.write_text("pub fn number() -> u32 { 41 + 1 }\n")
+            sync_source.write_text(lightweight_upstream.replace("{ 42 }", "{ 41 + 1 }"))
             _, calls = build("canonical producer", sync, *build_json, canonical=True)
             self.assertNotIn("native", calls)
             sync_consumer = prepare("synchronous-consumer")
-            shutil.rmtree(sync_consumer[0] / ".git")
-            (sync_consumer[0] / "ignored-file").unlink()
             shutil.copyfile(sync_source, sync_consumer[0] / "upstream/src/lib.rs")
             _, calls = build("canonical producer hits", sync_consumer, *build_json)
             self.assertNotIn("native", calls)
@@ -468,13 +695,23 @@ fn generated_file_is_local() {{
                 f"app_{seed}",
             )
             self.assertIn("native", calls)
-            self.assertFalse(list((state / "spool").iterdir()))
+            for record in (state / "spool").glob("*.json"):
+                arguments = json.loads(record.read_text())["invocation"]["arguments"]
+                self.assertNotIn(
+                    b"--test", [base64.b64decode(value) for value in arguments]
+                )
+            run("promote eligible test dependencies", [self.driver, "promote"])
 
-            # A fresh consumer of an existing output must try the daemon.
-            # Keep the fallback workload small in benchmark mode too.
+            # Seed one compiler unit so the elapsed time measures a single
+            # stalled handshake plus a lightweight compiler fallback.
+            stall_seed = prepare("stall-seed")
+            shutil.copyfile(sync_source, stall_seed[0] / "upstream/src/lib.rs")
+            stall_unit = ("build", "-p", f"probe_{seed}")
+            _, calls = build(
+                "seed stalled daemon test", stall_seed, *stall_unit, canonical=True
+            )
+            self.assertNotIn("native", calls)
             stalled = prepare("stalled")
-            shutil.rmtree(stalled[0] / ".git")
-            (stalled[0] / "ignored-file").unlink()
             shutil.copyfile(sync_source, stalled[0] / "upstream/src/lib.rs")
             server_path = root / "stalled.sock"
             with socket.socket(socket.AF_UNIX) as server:
@@ -505,7 +742,7 @@ fn generated_file_is_local() {{
                 thread.start()
                 try:
                     elapsed, calls = build(
-                        "stalled daemon hit fallback", stalled, *build_json
+                        "stalled daemon hit fallback", stalled, *stall_unit
                     )
                     self.assertIn("native", calls)
                     self.assertTrue(connected.is_set())
@@ -514,11 +751,98 @@ fn generated_file_is_local() {{
                     stop.set()
                     thread.join(1)
 
+            with tempfile.TemporaryDirectory(prefix="dyndrv-layoutless-") as temp:
+                fixture = Path(temp)
+                workspace = fixture / "workspace"
+                workspace.mkdir()
+                (workspace / "src").mkdir()
+                (workspace / "Cargo.toml").write_text(
+                    f'[package]\nname = "layoutless_{seed}"\nversion = "0.1.0"\nedition = "2024"\n'
+                )
+                (workspace / "build.rs").write_text(
+                    """fn main() {
+    println!("cargo::rustc-env=PROVENANCE=from-script");
+}
+"""
+                )
+                (workspace / "src/main.rs").write_text(
+                    'fn main() { assert_eq!(env!("PROVENANCE"), "from-script"); }\n'
+                )
+                config = fixture / "config.json"
+                settings = json.loads(first[2].read_text()) | {
+                    "workspace": str(workspace),
+                    "logical_workspace": str(workspace),
+                    "allow_untracked_workspace": True,
+                }
+                config.write_text(json.dumps(settings))
+                layoutless_env = environment | {
+                    "CARGO_TARGET_DIR": str(fixture / "target")
+                }
+                run(
+                    "layoutless lockfile",
+                    [cargo, "generate-lockfile", "--offline"],
+                    env=layoutless_env,
+                    cwd=workspace,
+                )
+                metadata = json.loads(
+                    subprocess.check_output(
+                        [
+                            cargo,
+                            "metadata",
+                            "--format-version=1",
+                            "--no-deps",
+                            "--offline",
+                        ],
+                        env=layoutless_env,
+                        cwd=workspace,
+                    )
+                )
+                physical_build = Path(metadata["build_directory"])
+                self.assertTrue(
+                    physical_build.is_relative_to(fixture)
+                    or physical_build.is_relative_to(
+                        Path(environment["CARGO_BUILD_BUILD_DIR"]).parent
+                    )
+                )
+                self.addCleanup(shutil.rmtree, physical_build, True)
+                command = [
+                    self.driver,
+                    "hybrid-cargo",
+                    "--config",
+                    config,
+                    "--",
+                    cargo,
+                    "run",
+                    "-q",
+                ]
+                trace.write_text("")
+                run(
+                    "layoutless native build.rs",
+                    command,
+                    env=layoutless_env,
+                    cwd=workspace,
+                )
+                self.assertEqual(trace.read_text().splitlines().count("native"), 2)
+                run("promote layoutless DAG", [self.driver, "promote"])
+                shutil.rmtree(physical_build)
+                shutil.rmtree(fixture / "target", ignore_errors=True)
+                trace.write_text("")
+                run(
+                    "layoutless build.rs hits",
+                    command,
+                    env=layoutless_env,
+                    cwd=workspace,
+                )
+                self.assertNotIn("native", trace.read_text().splitlines())
+
             baseline = prepare("cargo")
+            (baseline[0] / "upstream/src/lib.rs").write_text(benchmark_upstream)
             baseline_env = environment | {
                 "CARGO_TARGET_DIR": str(baseline[1] / "target")
             }
+            (baseline[0] / "optional.txt").unlink()
             baseline_env.pop("GITHUB_TOKEN")
+            baseline_env.pop("CARGO_PKG_CALLER_SECRET")
             if template_path := environment.get("CARGO_BUILD_BUILD_DIR"):
                 result = subprocess.check_output(
                     [cargo, "metadata", "--format-version=1", "--no-deps", "--offline"],
@@ -580,7 +904,6 @@ fn generated_file_is_local() {{
             old_stamp = time.time() - 8 * 24 * 60 * 60
             stale_records = [derivations[0]]
             for category in (
-                "valid-outputs",
                 "source-signatures",
                 "failed-promotions",
                 "spool",

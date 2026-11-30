@@ -2,8 +2,10 @@
 use cargo_metadata::camino::Utf8Path;
 use color_eyre::eyre::{self, Context};
 use nix_nar::{FileSystem, FileSystemMetadata, NativeFileSystem};
+use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
+use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(target_os = "linux")]
@@ -22,7 +24,7 @@ pub struct WorkspaceSource {
     pub root: PathBuf,
     compiler_state: BTreeSet<PathBuf>,
     excluded: BTreeSet<PathBuf>,
-    hybrid_files: Option<BTreeMap<PathBuf, BTreeSet<String>>>,
+    hybrid_files: Option<TrackedFiles>,
     synthetic: bool,
     #[cfg(target_os = "linux")]
     hybrid_root: Option<fs::File>,
@@ -182,6 +184,275 @@ impl FileSystem for &WorkspaceAlias {
     }
 }
 
+type TrackedFiles = BTreeMap<PathBuf, BTreeSet<String>>;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct WorkspaceFiles {
+    tracked: Option<TrackedFiles>,
+    outputs: BTreeSet<PathBuf>,
+    pub(crate) clean: bool,
+    directories: BTreeMap<PathBuf, [i64; 4]>,
+}
+
+impl WorkspaceFiles {
+    pub(crate) fn scan(
+        root: &Path,
+        outputs: &[PathBuf],
+        allow_untracked: bool,
+    ) -> eyre::Result<Option<Self>> {
+        let outputs: BTreeSet<_> = outputs
+            .iter()
+            .filter_map(|path| path.strip_prefix(root).ok())
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .chain([PathBuf::from("target")])
+            .collect();
+        let excluded = |path: &Path| {
+            [".git", ".jj"].iter().any(|name| path.starts_with(name))
+                || outputs.iter().any(|output| path.starts_with(output))
+        };
+        let git = || Self::command(option_env!("CARGO_DYNDRV_GIT").unwrap_or("git"));
+        let marker = root.ancestors().find_map(|directory| {
+            [".git", ".jj"]
+                .into_iter()
+                .find(|name| directory.join(name).symlink_metadata().is_ok())
+                .map(|name| (directory, name))
+        });
+        let (tracked, others) = match marker {
+            Some((_, ".git")) => {
+                let mut command = git();
+                command.arg("-C").arg(root);
+                let top = Self::list(command.args(["rev-parse", "--show-toplevel"]))?;
+                root.strip_prefix(Self::path_line(&top))?;
+                let listing = |options: &[&str]| {
+                    Self::list(
+                        git()
+                            .arg("-C")
+                            .arg(root)
+                            .args(["ls-files", "-z"])
+                            .args(options),
+                    )
+                };
+                (
+                    listing(&["--cached"])?,
+                    Some(listing(&[
+                        "--others",
+                        "--exclude-standard",
+                        "--exclude=.jj/",
+                    ])?),
+                )
+            }
+            Some((directory, ".jj")) => {
+                let listing = Self::list(
+                    Self::command(option_env!("CARGO_DYNDRV_JJ").unwrap_or("jj"))
+                        .args(["--no-pager", "--ignore-working-copy", "-R"])
+                        .arg(directory)
+                        .args(["file", "list", "-T", r#"path ++ "\0""#]),
+                )?;
+                let prefix = root.strip_prefix(directory)?;
+                let mut tracked = Vec::new();
+                for path in Self::paths(&listing).filter_map(|path| path.strip_prefix(prefix).ok())
+                {
+                    tracked.extend(path.as_os_str().as_bytes());
+                    tracked.push(0);
+                }
+                let repo = directory.join(".jj/repo");
+                let repo = if repo.is_dir() {
+                    repo
+                } else {
+                    directory
+                        .join(".jj")
+                        .join(Self::path_line(&fs::read(&repo)?))
+                };
+                let store = repo.join("store");
+                let target = store.join("git_target");
+                let others = if target.is_file() {
+                    let backing = store
+                        .join(Self::path_line(&fs::read(target)?))
+                        .canonicalize()?;
+                    let listing = Self::list(
+                        git()
+                            // A colocated backing store may have a different workspace's
+                            // index. Treat Git's worktree listing as unindexed, then
+                            // subtract the JJ working-copy commit's file list below.
+                            .env("GIT_INDEX_FILE", "/proc/self/cargo-dyndrv-index")
+                            .arg("--git-dir")
+                            .arg(backing)
+                            .arg("--work-tree")
+                            .arg(directory)
+                            .arg("-C")
+                            .arg(root)
+                            .args([
+                                "ls-files",
+                                "-z",
+                                "--others",
+                                "--exclude-standard",
+                                "--exclude=.jj/",
+                            ]),
+                    )?;
+                    Some(listing)
+                } else {
+                    None
+                };
+                (tracked, others)
+            }
+            _ if allow_untracked => {
+                return Ok(Some(Self {
+                    tracked: None,
+                    outputs,
+                    clean: true,
+                    directories: BTreeMap::new(),
+                }));
+            }
+            _ => return Ok(None),
+        };
+        let tracked: BTreeSet<_> = Self::paths(&tracked).collect();
+        let clean = others.is_some_and(|others| {
+            Self::paths(&others).all(|path| excluded(path) || tracked.contains(path))
+        });
+        let mut files = TrackedFiles::new();
+        let mut directories = BTreeMap::from([(PathBuf::new(), Self::directory_stamp(root)?)]);
+        for path in tracked {
+            if excluded(path)
+                || !path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            {
+                continue;
+            }
+            let mut directory = PathBuf::new();
+            let mut entries = Vec::new();
+            let mut components = path.iter().peekable();
+            while let Some(name) = components.next() {
+                let child = directory.join(name);
+                let is_directory = components.peek().is_some();
+                if !(is_directory && directories.contains_key(&child)) {
+                    let info = match root.join(&child).symlink_metadata() {
+                        Ok(info) => info,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if is_directory && info.is_dir() {
+                        directories.insert(child.clone(), Self::times(&info));
+                    } else if is_directory || !info.is_file() {
+                        break;
+                    }
+                }
+                entries.push((
+                    directory,
+                    name.to_str()
+                        .ok_or_else(|| eyre::eyre!("non-UTF8 workspace path"))?
+                        .to_owned(),
+                ));
+                directory = child;
+            }
+            if directory == path {
+                for (parent, name) in entries {
+                    files.entry(parent).or_default().insert(name);
+                }
+            }
+        }
+        Ok(Some(Self {
+            tracked: Some(files),
+            outputs,
+            clean,
+            directories,
+        }))
+    }
+
+    fn command(binary: &str) -> Command {
+        let mut command = Command::new(binary);
+        command.env_clear();
+        for name in ["PATH", "HOME", "XDG_CONFIG_HOME"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command
+    }
+
+    fn list(command: &mut Command) -> eyre::Result<Vec<u8>> {
+        let output = command.output()?;
+        if !output.status.success() {
+            eyre::bail!(
+                "could not list hybrid workspace sources: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(output.stdout)
+    }
+
+    fn paths(bytes: &[u8]) -> impl Iterator<Item = &Path> {
+        bytes
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| Path::new(OsStr::from_bytes(path)))
+    }
+
+    fn path_line(bytes: &[u8]) -> &Path {
+        Path::new(OsStr::from_bytes(
+            bytes.strip_suffix(b"\n").unwrap_or(bytes),
+        ))
+    }
+
+    fn times(info: &fs::Metadata) -> [i64; 4] {
+        [
+            info.mtime(),
+            info.mtime_nsec(),
+            info.ctime(),
+            info.ctime_nsec(),
+        ]
+    }
+
+    fn directory_stamp(path: &Path) -> io::Result<[i64; 4]> {
+        let info = path.symlink_metadata()?;
+        if !info.is_dir() {
+            return Err(io::Error::other("expected a tracked directory"));
+        }
+        Ok(Self::times(&info))
+    }
+
+    pub(crate) fn unchanged(&self, root: &Path) -> bool {
+        self.clean
+            && self.directories.iter().all(|(path, stamp)| {
+                Self::directory_stamp(&root.join(path)).is_ok_and(|actual| actual == *stamp)
+            })
+    }
+
+    pub(crate) fn is_tracked(&self) -> bool {
+        self.tracked.is_some()
+    }
+
+    pub(crate) fn for_capture(mut self) -> Self {
+        self.directories.clear();
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mask(&self, overlay: &Path, relative: &Path) -> io::Result<()> {
+        let tracked = self.tracked.as_ref().expect("mask requires tracked files");
+        for entry in fs::read_dir(overlay.join(relative))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| {
+                tracked
+                    .get(relative)
+                    .is_some_and(|names| names.contains(name))
+            }) {
+                if kind.is_dir() {
+                    self.mask(overlay, &relative.join(name))?;
+                }
+            } else if kind.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl WorkspaceSource {
     pub fn new(explicit_root: &Path, cargo_root: &Path, target_dir: &Path) -> eyre::Result<Self> {
         let root = explicit_root
@@ -237,7 +508,7 @@ impl WorkspaceSource {
         }
     }
 
-    pub(crate) fn hybrid_workspace(root: &Path, outputs: &[PathBuf]) -> eyre::Result<Self> {
+    pub(crate) fn hybrid_workspace(root: &Path, files: &WorkspaceFiles) -> eyre::Result<Self> {
         let mut source = Self::generated_dir(root);
         #[cfg(target_os = "linux")]
         {
@@ -248,101 +519,9 @@ impl WorkspaceSource {
                     .open(root)?,
             );
         }
-        source.excluded = [".git", ".jj", "target"]
-            .iter()
-            .map(|name| root.join(name))
-            .chain(
-                outputs
-                    .iter()
-                    .filter(|path| path.starts_with(root) && *path != root)
-                    .cloned(),
-            )
-            .collect();
-        if root
-            .join(".git")
-            .symlink_metadata()
-            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        {
-            // Apply the same conservative walk to jj-only and synthetic workspaces.
-            source.synthetic = true;
-            return Ok(source);
-        }
-        let mut files = BTreeMap::<PathBuf, BTreeSet<String>>::new();
-        let mut directories = BTreeSet::new();
-        for (tracked, options) in [
-            (true, &["--cached"][..]),
-            (false, &["--others", "--exclude-standard"][..]),
-        ] {
-            let mut git = Command::new(option_env!("CARGO_DYNDRV_GIT").unwrap_or("git"));
-            git.env_clear();
-            for name in ["PATH", "HOME", "XDG_CONFIG_HOME"] {
-                if let Some(value) = std::env::var_os(name) {
-                    git.env(name, value);
-                }
-            }
-            let listing = git
-                .arg("-C")
-                .arg(root)
-                .args(["ls-files", "-z"])
-                .args(options)
-                .output()?;
-            if !listing.status.success() {
-                eyre::bail!("could not list hybrid workspace sources");
-            }
-            for path in listing.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-                let path = Path::new(std::ffi::OsStr::from_bytes(path));
-                if !path.components().all(|part| match part {
-                    Component::Normal(name) => {
-                        name != ".git"
-                            && name != ".jj"
-                            && (tracked || !name.as_bytes().starts_with(b"."))
-                    }
-                    _ => false,
-                }) {
-                    continue;
-                }
-                let absolute = root.join(path);
-                if source
-                    .excluded
-                    .iter()
-                    .any(|excluded| absolute.starts_with(excluded))
-                {
-                    continue;
-                }
-                // An index entry can name a removed file, a symlink or a gitlink.
-                // Resolve ancestors one component at a time without traversing links.
-                let mut directory = root.to_path_buf();
-                let mut entries = Vec::new();
-                let mut components = path.iter().peekable();
-                while let Some(name) = components.next() {
-                    let child = directory.join(name);
-                    let directory_component = components.peek().is_some();
-                    if !(directory_component && directories.contains(&child)) {
-                        let info = match child.symlink_metadata() {
-                            Ok(info) => info,
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                            Err(error) => return Err(error.into()),
-                        };
-                        if directory_component && info.is_dir() {
-                            directories.insert(child.clone());
-                        } else if directory_component || !info.is_file() {
-                            break;
-                        }
-                    }
-                    let name = name
-                        .to_str()
-                        .ok_or_else(|| eyre::eyre!("non-UTF8 workspace path"))?;
-                    entries.push((directory, name.to_owned()));
-                    directory = child;
-                }
-                if directory == absolute {
-                    for (parent, name) in entries {
-                        files.entry(parent).or_default().insert(name);
-                    }
-                }
-            }
-        }
-        source.hybrid_files = Some(files);
+        source.excluded = files.outputs.iter().map(|path| root.join(path)).collect();
+        source.synthetic = files.tracked.is_none();
+        source.hybrid_files = files.tracked.clone();
         Ok(source)
     }
 
@@ -457,7 +636,7 @@ impl FileSystem for &WorkspaceSource {
     fn read_dir(&self, path: &Utf8Path) -> io::Result<Vec<String>> {
         if let Some(files) = &self.hybrid_files {
             return Ok(files
-                .get(path.as_std_path())
+                .get(path.as_std_path().strip_prefix(&self.root).unwrap())
                 .into_iter()
                 .flatten()
                 .cloned()
