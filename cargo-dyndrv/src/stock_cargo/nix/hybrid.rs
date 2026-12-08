@@ -249,62 +249,66 @@ fn owned_directory(path: &Path) -> eyre::Result<()> {
 }
 
 impl Settings {
+    fn allows_session_environment(&self, name: &str) -> bool {
+        if Self::cargo_environment(name)
+            || name.starts_with("CARGO_PKG_")
+            || name.starts_with("CARGO_MANIFEST_")
+        {
+            return false;
+        }
+        matches!(
+            name,
+            "PATH"
+                | "HOME"
+                | "USER"
+                | "LOGNAME"
+                | "TMPDIR"
+                | "TERM"
+                | "LANG"
+                | "SOURCE_DATE_EPOCH"
+                | "EXTRA_MACOS_LIBS_FOR_GNU_GCC"
+        ) || AMBIENT.contains(&name)
+            || [
+                "LC_",
+                "CARGO",
+                "RUST",
+                "CC",
+                "CXX",
+                "AR",
+                "RANLIB",
+                "LD",
+                "NM",
+                "STRIP",
+                "OBJCOPY",
+                "CFLAGS",
+                "CXXFLAGS",
+                "CPPFLAGS",
+                "LDFLAGS",
+                "PKG_CONFIG",
+                "OPENSSL_",
+                "PYO3_",
+                "PYTHON",
+                "CMAKE_",
+                "BINDGEN_",
+                "LIBCLANG_",
+                "PROTOC",
+                "DEP_",
+                "NIX_",
+                "SYMBOLICA_LICENSE",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || self.included_names.contains(name)
+            || self.omitted_names.contains(name)
+            || self
+                .omitted_prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+    }
+
     pub(in crate::stock_cargo) fn environment(&self) -> BTreeMap<OsString, OsString> {
         std::env::vars_os()
-            .filter(|(name, _)| {
-                let Some(name) = name.to_str() else {
-                    return false;
-                };
-                if Self::cargo_environment(name)
-                    || name.starts_with("CARGO_PKG_")
-                    || name.starts_with("CARGO_MANIFEST_")
-                {
-                    return false;
-                }
-                matches!(
-                    name,
-                    "PATH"
-                        | "HOME"
-                        | "USER"
-                        | "LOGNAME"
-                        | "TMPDIR"
-                        | "TERM"
-                        | "LANG"
-                        | "SOURCE_DATE_EPOCH"
-                        | "EXTRA_MACOS_LIBS_FOR_GNU_GCC"
-                ) || AMBIENT.contains(&name)
-                    || [
-                        "LC_",
-                        "CARGO",
-                        "RUST",
-                        "CC",
-                        "CXX",
-                        "AR",
-                        "RANLIB",
-                        "LD",
-                        "NM",
-                        "STRIP",
-                        "OBJCOPY",
-                        "CFLAGS",
-                        "CXXFLAGS",
-                        "CPPFLAGS",
-                        "LDFLAGS",
-                        "PKG_CONFIG",
-                        "OPENSSL_",
-                        "PYO3_",
-                        "PYTHON",
-                        "CMAKE_",
-                        "BINDGEN_",
-                        "LIBCLANG_",
-                        "PROTOC",
-                        "DEP_",
-                        "NIX_",
-                        "SYMBOLICA_LICENSE",
-                    ]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-                    || self.included_names.contains(name)
-            })
+            .filter(|(name, _)| name.to_str().is_some_and(|name| self.allows_session_environment(name)))
             .collect()
     }
 
@@ -1930,5 +1934,31 @@ mod tests {
                 arguments(kind, "/tmp/b", true, "clang")
             );
         }
+    }
+
+    #[test]
+    fn session_environment_retains_runtime_and_forwarded_variables() {
+        let settings = Settings {
+            socket: "/tmp/sock".into(),
+            real_store: "/tmp/store".into(),
+            nix: "nix".into(),
+            workspace: "/tmp/ws".into(),
+            logical_workspace: "/build/ws".into(),
+            inputs: BTreeSet::new(),
+            package_store_inputs: BTreeMap::new(),
+            omitted_names: BTreeSet::from(["SYMBOLICA_DATA_DIRECTORY".into()]),
+            omitted_prefixes: vec!["GL_".into(), "GAMMALOOP_".into()],
+            included_names: BTreeSet::from([
+                "GAMMALOOP_WORKSPACE_ROOT".into(),
+                "NO_SYMBOLICA_OEM_LICENSE".into(),
+            ]),
+            allow_untracked_workspace: false,
+        };
+        assert!(settings.allows_session_environment("SYMBOLICA_DATA_DIRECTORY"));
+        assert!(settings.allows_session_environment("GL_LOG"));
+        assert!(settings.allows_session_environment("GAMMALOOP_TESTS_NO_CLEAN_STATE"));
+        assert!(settings.allows_session_environment("NO_SYMBOLICA_OEM_LICENSE"));
+        assert!(!settings.allows_session_environment("UNRELATED_HOST_VAR"));
+        assert!(!settings.allows_session_environment("CARGO_PKG_NAME"));
     }
 }
