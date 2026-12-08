@@ -677,7 +677,10 @@ class Worker:
                 "package_store_inputs": {
                     package["target"]: package["source"] for package in packages
                 },
-                "included_names": sorted(self.workspace_names),
+                "included_names": sorted(
+                    self.workspace_names
+                    | set(self.spec.get("forward_environment_names", []))
+                ),
                 "omitted_names": sorted(self.runtime_names - self.workspace_names),
                 "omitted_prefixes": list(self.runtime_prefixes),
             }
