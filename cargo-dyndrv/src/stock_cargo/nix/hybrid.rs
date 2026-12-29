@@ -13,8 +13,14 @@ pub(super) const DEPENDENCIES: &str = "hybrid-dependencies.json";
 pub(in crate::stock_cargo) const SYNCHRONOUS: &str = "CARGO_DYNDRV_HYBRID_SYNCHRONOUS";
 mod batch;
 mod dep_info;
+mod shared_incremental;
 mod spool_invocation;
 pub(in crate::stock_cargo) use batch::{promote, prune_state};
+use shared_incremental::SharedIncremental;
+pub(in crate::stock_cargo) use shared_incremental::{
+    ROOT_NAME as SHARED_INCREMENTAL_ROOT_NAME, private_root as shared_incremental_root,
+    shared_incremental_requested,
+};
 
 const SESSION: &str = "CARGO_DYNDRV_HYBRID_SESSION";
 const CONFIG: &str = "CARGO_DYNDRV_HYBRID_CONFIG";
@@ -70,6 +76,17 @@ impl Drop for SessionDirectory {
             unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
         }
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl SessionDirectory {
+    /// Lets the wrapper use a shared incremental root that the launcher has
+    /// validated and locked for the lifetime of this session.
+    pub(in crate::stock_cargo) fn authorize_shared_incremental(
+        &self,
+        root: &Path,
+    ) -> eyre::Result<()> {
+        shared_incremental::authorize(&self.0, root)
     }
 }
 
@@ -308,7 +325,10 @@ impl Settings {
 
     pub(in crate::stock_cargo) fn environment(&self) -> BTreeMap<OsString, OsString> {
         std::env::vars_os()
-            .filter(|(name, _)| name.to_str().is_some_and(|name| self.allows_session_environment(name)))
+            .filter(|(name, _)| {
+                name.to_str()
+                    .is_some_and(|name| self.allows_session_environment(name))
+            })
             .collect()
     }
 
@@ -1655,8 +1675,6 @@ pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()
     let (program, args) = arguments
         .split_first()
         .ok_or_else(|| eyre::eyre!("missing compiler"))?;
-    let mut native = Command::new(program);
-    native.args(args);
     trace("wrapper");
     if Backend::is_probe(program, args)
         || Path::new(program).file_name() != Some(OsStr::new("rustc"))
@@ -1664,7 +1682,7 @@ pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()
             .iter()
             .any(|arg| arg == "-" || arg == "--print" || arg.as_bytes().starts_with(b"--print="))
     {
-        return Err(native.exec().into());
+        return Err(Command::new(program).args(args).exec().into());
     }
     let session = std::env::var_os(SESSION)
         .map(PathBuf::from)
@@ -1733,6 +1751,32 @@ pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()
     if matches!(attempt, Ok(None)) {
         return Ok(());
     }
+    // Only the native compiler sees shared incremental state, through a
+    // private staging directory seeded from the shared baseline. Planning, Nix
+    // keys and local markers keep using Cargo's own arguments.
+    let build_dir = std::env::var_os(BUILD_DIR).map(PathBuf::from);
+    let shared = SharedIncremental::native(
+        program,
+        args,
+        &session,
+        build_dir.as_deref(),
+        &settings.workspace,
+        &settings.logical_workspace,
+    );
+    let native_args = shared.as_ref().map_or(args, |shared| shared.args());
+    // Both spawn paths below hand the compiler the staging lock, so it keeps
+    // its staging directory locked against reapers until it exits itself,
+    // even if this wrapper is killed while it runs. `shared` stays alive
+    // until after `status()`.
+    let native_command = || {
+        let mut command = Command::new(program);
+        command.args(native_args);
+        if let Some(shared) = &shared {
+            shared.inherit_staging_lock(&mut command);
+        }
+        command
+    };
+    let mut native = native_command();
     let workspace_unit =
         matches!(&attempt, Ok(Some((_, _, _, unit, _))) if unit.is_workspace_unit(&settings));
     let mut tracked_view = true;
@@ -1761,10 +1805,15 @@ pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()
         Err(error) if bind_view => {
             trace(&format!("tracked compiler mount unavailable: {error}"));
             tracked_view = false;
-            Command::new(program).args(args).status()?
+            native_command().status()?
         }
         result => result?,
     };
+    // Publish and delete the staging directory now: `Session::exit` below
+    // skips destructors.
+    if let Some(shared) = shared {
+        shared.finish(status.success());
+    }
     Rustc::mark_local(args);
     if let Ok(Some((state, record, promotion, unit, (pending, receipt)))) = attempt {
         let eligible_view = !workspace_unit
