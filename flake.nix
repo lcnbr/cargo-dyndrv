@@ -43,6 +43,7 @@
             SOURCE_WRAP
             ENV_WRAP
             TARGET_ENV
+            CARGO_DYNDRV_BUILDER
             ;
         };
         cross =
@@ -74,6 +75,9 @@
               ENV_WRAP
               TARGET_ENV
               ;
+            # This shell runs a native driver, whose compiler derivations need
+            # a native builder. The cross driver above names a cross builder.
+            inherit (pkgs'.buildPackages.cargo-dyndrv) CARGO_DYNDRV_BUILDER;
           };
       });
 
@@ -108,6 +112,9 @@
                 ./compile-wrap
                 ./source-wrap
                 ./compiler-recipe
+                # A library dependency outside the workspace. The sandbox
+                # executable is built separately, from fewer sources.
+                ./stock-compile
               ];
             };
             cargoLock = {
@@ -131,6 +138,8 @@
               TARGET_ENV = lib.getExe (makeHelper "target-env");
               CARGO_DYNDRV_GIT = lib.getExe final.buildPackages.git;
               CARGO_DYNDRV_JJ = lib.getExe final.buildPackages.jujutsu;
+              # The driver emits derivations for the platform it runs on.
+              CARGO_DYNDRV_BUILDER = lib.getExe final.cargo-dyndrv-builder;
 
               LN = lib.getExe' final.buildPackages.coreutils "ln";
             };
@@ -140,6 +149,7 @@
         in
         {
           cargo-dyndrv-worker = final.callPackage ./nix/worker.nix { };
+          cargo-dyndrv-builder = final.callPackage ./nix/builder.nix { };
           cargo-dyndrv = final.rustPlatform.buildRustPackage baseArgs;
           cargo-dyndrv-dyn = final.buildDynamicCrate (
             baseArgs
@@ -155,6 +165,7 @@
       packages = forAllSystems (pkgs: {
         inherit (pkgs)
           cargo-dyndrv
+          cargo-dyndrv-builder
           cargo-dyndrv-worker
           cargo-dyndrv-dyn
           writeExtern

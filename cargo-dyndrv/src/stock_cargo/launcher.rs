@@ -1,5 +1,5 @@
 //! Establish stable source paths without staging the working tree.
-use super::{Session, hybrid};
+use super::{Session, builder, hybrid};
 use crate::source::{CARGO_CONFIG_NAMES, cargo_config_has_environment, resolve_target_directory};
 use color_eyre::eyre::{self, bail};
 use serde::{Deserialize, Serialize};
@@ -900,6 +900,10 @@ pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()>
     }
     let config = fs::canonicalize(config)?;
     let settings: hybrid::Settings = serde_json::from_slice(&fs::read(&config)?)?;
+    // Reject a broken builder selection before anything can choose native
+    // compilation: here for Cargo's configuration, or in a wrapper that cannot
+    // plan a derivation. The session pins the resolved builder for all wrappers.
+    let builder = builder::Pin::select()?;
     let environment = settings.environment();
     let mut command = Command::new(program);
     command.args(args).env_clear().envs(&environment);
@@ -959,7 +963,7 @@ pub(super) fn run(arguments: &[OsString], synchronous: bool) -> eyre::Result<()>
     };
     let session =
         if cargo_config_allows_hybrid(&settings, &cwd, &environment, args).unwrap_or(false) {
-            let session = hybrid::Settings::apply(&mut command, &config, &state)?;
+            let session = hybrid::Settings::apply(&mut command, &config, &state, &builder)?;
             if synchronous {
                 command.env(hybrid::SYNCHRONOUS, "1");
             } else {

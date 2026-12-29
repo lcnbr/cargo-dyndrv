@@ -7,6 +7,7 @@ use crate::{
     tools::Tool,
     util::IntoBytes,
 };
+pub(super) mod builder;
 pub(super) mod hybrid;
 mod incremental;
 mod jobserver;
@@ -23,7 +24,8 @@ use harmonia_store_derivation::{
 };
 use harmonia_store_path::{StoreDir, StorePath, StorePathName};
 use harmonia_store_remote::{DaemonStore, HandshakeDaemonStore};
-use harmonia_utils_hash::{Algorithm::SHA256, HashFormat, Sha256};
+use harmonia_utils_hash::{Algorithm::SHA256, Sha256};
+use incremental::LocalState;
 use libc::{
     AT_EACCESS, AT_FDCWD, EACCES, EROFS, O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK, ST_RDONLY, W_OK,
 };
@@ -43,17 +45,18 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::ExitStatusExt,
     },
     path::{Component, Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus},
     str::FromStr,
     time::Instant,
 };
+use stock_compile::{CapturedProcess, CompilerOutput, Invocation, monotonic_seconds};
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -261,29 +264,6 @@ impl CompilerInputs {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Invocation {
-    trees: BTreeMap<PathBuf, PathBuf>,
-    source: PathBuf,
-    target: PathBuf,
-    cwd: PathBuf,
-    output: CompilerOutput,
-    incremental: Option<incremental::State>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    hybrid: bool,
-    jobserver: bool,
-    source_overlay: bool,
-    #[serde(default)]
-    private_target: bool,
-    program: Vec<u8>,
-    arguments: Vec<Vec<u8>>,
-    stdin: Option<Vec<u8>>,
-    environment: Vec<(Vec<u8>, Vec<u8>)>,
-    // Original Cargo path -> immutable Nix input, including transitive files.
-    dependencies: BTreeMap<PathBuf, PathBuf>,
-}
-
 const INVOCATION_NAME: &str = "stock-cargo-invocation.json";
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -358,7 +338,7 @@ impl CanonicalDrv {
             platform: store::PLATFORM.clone(),
             builder: builder.to_path_buf().into_bytes(),
             args: vec![
-                "stock-compile".into(),
+                stock_compile::COMMAND.into(),
                 request_path.to_absolute_path(&store_dir).into_bytes(),
             ],
             env: BTreeMap::from([("out".into(), Default::default())]),
@@ -543,197 +523,6 @@ pub(super) enum SnapshotMode {
     // references must be unioned with its existing roots, never used to prune.
     // This collects ownership; consumption still authenticates mutable bytes.
     Incremental,
-}
-
-// Own the child until its pipes are drained and it is reaped. In particular,
-// an early metadata decoder/import error must cancel the live Nix client.
-struct CapturedProcess {
-    child: std::process::Child,
-    stdout: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
-    stdin: Option<std::thread::JoinHandle<std::io::Result<()>>>,
-    stderr: BufReader<std::process::ChildStderr>,
-    bytes: Vec<u8>,
-}
-
-impl CapturedProcess {
-    fn spawn(command: &mut Command, input: Option<Vec<u8>>) -> std::io::Result<Self> {
-        let mut child = command
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let stdin = input.map(|input| {
-            let mut pipe = child.stdin.take().unwrap();
-            std::thread::spawn(move || pipe.write_all(&input))
-        });
-        let mut stdout = child.stdout.take().unwrap();
-        let stdout = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes)?;
-            Ok(bytes)
-        });
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        Ok(Self {
-            child,
-            stdout: Some(stdout),
-            stdin,
-            stderr,
-            bytes: Vec::new(),
-        })
-    }
-
-    fn line(&mut self) -> std::io::Result<&[u8]> {
-        let offset = self.bytes.len();
-        self.stderr.read_until(b'\n', &mut self.bytes)?;
-        Ok(&self.bytes[offset..])
-    }
-
-    fn finish(mut self) -> std::io::Result<std::process::Output> {
-        let status = self.child.wait()?;
-        let stdout = self
-            .stdout
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| std::io::Error::other("compiler stdout reader panicked"))??;
-        if let Some(writer) = self.stdin.take() {
-            match writer
-                .join()
-                .map_err(|_| std::io::Error::other("compiler stdin writer panicked"))?
-            {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(std::process::Output {
-            status,
-            stdout,
-            stderr: std::mem::take(&mut self.bytes),
-        })
-    }
-}
-
-impl Drop for CapturedProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-enum CompilerOutput {
-    Directory(PathBuf),
-    File(PathBuf),
-    Stdout,
-}
-
-impl CompilerOutput {
-    fn from_args(args: &[OsString], target: &Path) -> eyre::Result<Self> {
-        let mut output = None;
-        let mut remaining = args.iter();
-        while let Some(arg) = remaining.next() {
-            let candidate = if arg == "--out-dir" {
-                Self::Directory(
-                    remaining
-                        .next()
-                        .ok_or_else(|| eyre::eyre!("missing output directory"))?
-                        .into(),
-                )
-            } else if arg == "-o" {
-                match remaining
-                    .next()
-                    .ok_or_else(|| eyre::eyre!("missing output file"))?
-                {
-                    path if path == "-" => Self::Stdout,
-                    path => Self::File(path.into()),
-                }
-            } else {
-                continue;
-            };
-            if output.replace(candidate).is_some() {
-                bail!("multiple compiler output locations are not supported");
-            }
-        }
-        let output =
-            output.ok_or_else(|| eyre::eyre!("compiler lacks an explicit output location"))?;
-        output.validate(target)?;
-        // The observed rustix probes emit metadata only. Other explicit emit
-        // layouts need their own artifact contract, including side outputs.
-        if !matches!(output, Self::Directory(_))
-            && args
-                .iter()
-                .filter(|arg| arg.as_bytes().starts_with(b"--emit"))
-                .map(OsString::as_os_str)
-                .collect::<Vec<_>>()
-                != [OsStr::new("--emit=metadata")]
-        {
-            bail!("explicit file/stdout output currently requires --emit=metadata");
-        }
-        Ok(output)
-    }
-
-    fn validate(&self, target: &Path) -> eyre::Result<()> {
-        let path = match self {
-            Self::Directory(path) | Self::File(path) => path,
-            Self::Stdout => return Ok(()),
-        };
-        Backend::scratch(path)?;
-        if !path.starts_with(target) || path == target {
-            bail!("compiler output must be inside the Cargo target");
-        }
-        Ok(())
-    }
-
-    fn directory(&self) -> Option<&Path> {
-        match self {
-            Self::Directory(path) => Some(path),
-            Self::File(path) => path.parent(),
-            Self::Stdout => None,
-        }
-    }
-
-    fn writable<'a>(&'a self, root: &Path, cwd: &'a Path) -> Option<source_wrap::Writable<'a>> {
-        match self {
-            Self::Directory(path) if path.starts_with(root) => {
-                Some(source_wrap::Writable::Directory(path))
-            }
-            Self::File(path) if path.starts_with(root) => Some(source_wrap::Writable::File(path)),
-            Self::Stdout if cwd.starts_with(root) => {
-                Some(source_wrap::Writable::ScratchDirectory(cwd))
-            }
-            _ => None,
-        }
-    }
-}
-
-impl Invocation {
-    fn writable<'a>(&'a self, root: &Path) -> Vec<source_wrap::Writable<'a>> {
-        let mut writable = Vec::new();
-        if self.target.starts_with(root) && self.target != root {
-            // The source image has an empty target placeholder. Generated trees
-            // are materialized beneath it and verified independently below.
-            writable.push(if self.private_target {
-                source_wrap::Writable::EmptyDirectory(&self.target)
-            } else {
-                source_wrap::Writable::Directory(&self.target)
-            });
-            if matches!(self.output, CompilerOutput::Stdout)
-                && self.cwd.starts_with(root)
-                && !self.cwd.starts_with(&self.target)
-            {
-                writable.push(source_wrap::Writable::ScratchDirectory(&self.cwd));
-            }
-        } else if let Some(output) = self.output.writable(root, &self.cwd) {
-            writable.push(output);
-        }
-        writable
-    }
 }
 
 impl Backend {
@@ -953,38 +742,17 @@ impl Backend {
                 .any(|arg| arg == "--emit" || arg.as_bytes().starts_with(b"--emit="))
     }
 
+    // The sandbox builder applies the same digest and path rules.
     fn digest(bytes: &[u8]) -> String {
-        SHA256.digest(bytes).as_base16().as_bare().to_string()
+        stock_compile::digest(bytes)
     }
 
     fn store_path(path: &Path) -> eyre::Result<StorePath> {
-        let part = path
-            .strip_prefix("/nix/store")?
-            .components()
-            .next()
-            .ok_or_else(|| eyre::eyre!("missing store path"))?;
-        let Component::Normal(part) = part else {
-            bail!("invalid store path")
-        };
-        StorePath::from_base_path(
-            part.to_str()
-                .ok_or_else(|| eyre::eyre!("non-UTF8 store path"))?,
-        )
-        .map_err(Into::into)
+        StorePath::from_base_path(stock_compile::store_name(path)?).map_err(Into::into)
     }
 
     fn scratch(path: &Path) -> eyre::Result<()> {
-        if !path.is_absolute()
-            || !["/tmp", "/build"].iter().any(|root| path.starts_with(root))
-            || path
-                .components()
-                .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
-        {
-            bail!(
-                "initial Nix bridge requires normalized absolute scratch paths under /tmp or /build"
-            )
-        }
-        Ok(())
+        stock_compile::scratch(path)
     }
 
     fn physical(&self, path: &Path) -> eyre::Result<PathBuf> {
@@ -999,14 +767,7 @@ impl Backend {
     }
 
     pub(super) fn write_json(path: &Path, value: &impl Serialize) -> eyre::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        serde_json::to_writer(&mut file, value)?;
-        file.write_all(b"\n")?;
-        Ok(())
+        stock_compile::write_json(path, value)
     }
 
     fn bound_store_root(source: &Path, input: &Path) -> eyre::Result<Option<StorePath>> {
@@ -1187,12 +948,12 @@ impl Backend {
             trees.insert(source.clone(), input);
         }
         let builder_started = Instant::now();
-        let executable = std::env::current_exe()?;
+        let executable = builder::builder_executable()?;
         let mut builder_nar_bytes = 0;
         let builder_store = if let Ok(root) = Self::store_path(&executable)
             && daemon.is_valid_path(&root).await?
         {
-            // Keep the installed executable's dynamic loader and runtime
+            // Keep the installed builder's dynamic loader and runtime
             // references even when the compiler uses another toolchain closure.
             daemon.add_temp_root(&root).await?;
             executable
@@ -1992,11 +1753,45 @@ impl Backend {
         })
     }
 
+    fn compiler_environment(
+        &self,
+        variables: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> eyre::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut environment = Vec::new();
+        for (name, value) in variables {
+            let public_name = name
+                .to_str()
+                .ok_or_else(|| eyre::eyre!("environment name is not declared UTF-8"))?;
+            // The derivation already names the selected builder. Its spelling
+            // configures the driver and is never a compiler input.
+            if public_name == builder::VARIABLE
+                || self.config.omitted_environment_names.contains(public_name)
+            {
+                continue;
+            }
+            if self.config.environment_names.contains(public_name)
+                || self
+                    .config
+                    .environment_prefixes
+                    .iter()
+                    .any(|prefix| public_name.starts_with(prefix))
+            {
+                environment.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+            } else {
+                bail!("compiler environment name requires an explicit policy: {public_name}")
+            }
+        }
+        environment.sort();
+        Ok(environment)
+    }
+
     fn invocation(
         &self,
         program: &OsStr,
         args: &[OsString],
         role: &str,
+        variables: impl IntoIterator<Item = (OsString, OsString)>,
+        driver: Option<&StorePath>,
     ) -> eyre::Result<Invocation> {
         if role != "rustc-wrapper" {
             bail!(
@@ -2016,29 +1811,21 @@ impl Backend {
         if let Some(state) = &mut incremental {
             state.observe = self.config.incremental_observer;
         }
-        let mut environment = Vec::new();
-        for (name, value) in std::env::vars_os() {
-            let public_name = name
-                .to_str()
-                .ok_or_else(|| eyre::eyre!("environment name is not declared UTF-8"))?;
-            if self.config.omitted_environment_names.contains(public_name) {
-                continue;
-            }
-            if self.config.environment_names.contains(public_name)
-                || self
-                    .config
-                    .environment_prefixes
-                    .iter()
-                    .any(|prefix| public_name.starts_with(prefix))
-            {
-                environment.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
-            } else if !self.config.omitted_environment_names.contains(public_name) {
-                bail!("compiler environment name requires an explicit policy: {public_name}")
+        let inputs = self.compiler_inputs()?;
+        let mut environment = self.compiler_environment(variables)?;
+        for (name, value) in &mut environment {
+            if name == b"PATH" {
+                let required = [
+                    inputs.builder_store.as_path(),
+                    Path::new(program),
+                    Path::new(rustc),
+                ];
+                *value =
+                    builder::compiler_path(OsStr::from_bytes(value), driver, required)?.into_vec();
             }
         }
-        environment.sort();
         let trees = Self::source_trees(
-            &self.compiler_inputs()?.trees,
+            &inputs.trees,
             &cwd,
             args.iter().map(|value| value.as_bytes()),
             // Layout values still reach rustc and determine its request. They
@@ -2086,7 +1873,9 @@ impl Backend {
         let started = Instant::now();
         let inputs = self.compiler_inputs()?;
         Self::configured_socket(&self.config)?;
-        let mut invocation = self.invocation(program, args, role)?;
+        let driver = builder::driver_store()?;
+        let mut invocation =
+            self.invocation(program, args, role, std::env::vars_os(), driver.as_ref())?;
         let _incremental_lock = invocation
             .incremental
             .as_mut()
@@ -2257,7 +2046,7 @@ impl Backend {
                             metadata_ready.push(serde_json::json!({
                                 "path":artifact.path, "bytes":artifact.bytes.len(),
                                 "offsetSeconds":started.elapsed().as_secs_f64(),
-                                "monotonicSeconds":Self::monotonic_seconds()?
+                                "monotonicSeconds":monotonic_seconds()?
                             }));
                             early.insert(artifact.path, owner);
                             notifications.insert(artifact.notification.clone());
@@ -2456,301 +2245,6 @@ impl Backend {
         }
         Ok(status)
     }
-
-    fn children_cpu() -> std::io::Result<(f64, f64)> {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-        // SAFETY: getrusage writes a complete rusage on success; the allocation
-        // remains live and correctly aligned throughout the call.
-        if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: the successful call above initialized the complete value.
-        let usage = unsafe { usage.assume_init() };
-        let seconds = |value: libc::timeval| value.tv_sec as f64 + value.tv_usec as f64 / 1e6;
-        Ok((seconds(usage.ru_utime), seconds(usage.ru_stime)))
-    }
-
-    fn monotonic_seconds() -> std::io::Result<f64> {
-        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
-        // SAFETY: a successful clock_gettime initializes the live, aligned timespec.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: the call above succeeded.
-        let time = unsafe { time.assume_init() };
-        Ok(time.tv_sec as f64 + time.tv_nsec as f64 / 1e9)
-    }
-
-    fn compiler_output(
-        command: &mut Command,
-        input: Option<Vec<u8>>,
-        mut observe: impl FnMut(&[u8]) -> std::io::Result<()>,
-    ) -> std::io::Result<std::process::Output> {
-        // Drain compiler output while feeding input: neither pipe may block
-        // the other. A compiler rejecting its options may close stdin early.
-        let mut process = CapturedProcess::spawn(command, input)?;
-        loop {
-            let line = process.line()?;
-            if line.is_empty() {
-                break;
-            }
-            observe(line)?;
-        }
-        process.finish()
-    }
-
-    pub(super) fn build(arguments: &[OsString]) -> eyre::Result<()> {
-        let [request] = arguments else {
-            bail!("stock-compile requires one immutable invocation")
-        };
-        Self::store_path(Path::new(request))?;
-        if std::env::current_dir()? != Path::new("/build") {
-            bail!("stock-compile requires a private Nix /build")
-        }
-        let output = PathBuf::from(
-            std::env::var_os("out").ok_or_else(|| eyre::eyre!("missing Nix output"))?,
-        );
-        Self::store_path(&output)?;
-        let request_bytes = fs::read(request)?;
-        let mut invocation: Invocation = serde_json::from_slice(&request_bytes)?;
-        if invocation.private_target && !invocation.source_overlay {
-            bail!("private target storage requires source overlays");
-        }
-        if !invocation.hybrid || !invocation.source.starts_with("/nix/store") {
-            Self::scratch(&invocation.source)?;
-        }
-        Self::scratch(&invocation.target)?;
-        invocation.output.validate(&invocation.target)?;
-        let arguments: Vec<_> = invocation
-            .arguments
-            .iter()
-            .map(|a| OsString::from_vec(a.clone()))
-            .collect();
-        let expected_incremental =
-            incremental::State::from_args(&arguments, &invocation.target, &invocation.output)?;
-        if expected_incremental
-            .as_ref()
-            .map(|state| (&state.directory, &state.unit))
-            != invocation
-                .incremental
-                .as_ref()
-                .map(|state| (&state.directory, &state.unit))
-        {
-            bail!("incremental declaration does not match compiler arguments");
-        }
-        if !invocation.trees.keys().any(|source| {
-            invocation.cwd.starts_with(source)
-                || invocation.hybrid && source.starts_with(&invocation.cwd)
-        }) || invocation.source.starts_with(&invocation.target)
-        {
-            bail!("invalid invocation layout")
-        }
-        if invocation.hybrid && !hybrid::dependencies_built(&invocation.dependencies)? {
-            fs::create_dir(&output)?;
-            Self::write_json(&output.join("status.json"), &1)?;
-            return Ok(());
-        }
-        let input_started = Instant::now();
-        let mut materializer = if invocation.source_overlay {
-            source_wrap::Materializer::overlay(Path::new("/build/.dyndrv-source-overlays"))?
-        } else {
-            source_wrap::Materializer::Copy
-        };
-        for (destination, input) in &invocation.trees {
-            Self::store_path(input)?;
-            if destination != input {
-                Self::scratch(destination)?;
-                fs::create_dir_all(destination.parent().unwrap())?;
-                materializer.materialize(input, destination, &invocation.writable(destination))?;
-            }
-        }
-        let trees_ready = input_started.elapsed().as_secs_f64();
-        if let Some(state) = &invocation.incremental {
-            if invocation
-                .dependencies
-                .keys()
-                .any(|path| path.starts_with(&state.directory))
-            {
-                bail!("incremental state overlaps compiler dependencies");
-            }
-            state.restore()?;
-        }
-        let products = invocation
-            .incremental
-            .as_ref()
-            .filter(|state| state.observe)
-            .map(|state| incremental::Products::capture(&state.directory))
-            .transpose()?;
-        let incremental_ready = input_started.elapsed().as_secs_f64();
-        if let Some(directory) = invocation.output.directory() {
-            fs::create_dir_all(directory)?;
-        }
-        for (target, input) in &invocation.dependencies {
-            if !target.starts_with(&invocation.target) {
-                bail!("dependency destination escapes target")
-            }
-            Self::store_path(input)?;
-            fs::create_dir_all(target.parent().unwrap())?;
-            if target.symlink_metadata().is_ok() {
-                bail!("duplicate dependency destination")
-            }
-            fs::copy(input, target)?;
-        }
-        eprintln!(
-            "DYNDRV_STOCK_INPUTS_READY {}",
-            serde_json::json!({
-                "treeSeconds": trees_ready,
-                "incrementalSeconds": incremental_ready - trees_ready,
-                "incremental": invocation.incremental,
-                "dependencySeconds": input_started.elapsed().as_secs_f64() - incremental_ready,
-                "trees": invocation.trees,
-                "dependencyFiles": invocation.dependencies.len()
-            })
-        );
-        let program = OsStr::from_bytes(&invocation.program);
-        Self::store_path(Path::new(&program))?;
-        let env = invocation
-            .environment
-            .iter()
-            .map(|(k, v)| (OsStr::from_bytes(k), OsStr::from_bytes(v)));
-        let mut command = Command::new(program);
-        command
-            .args(invocation.arguments.iter().map(|a| OsStr::from_bytes(a)))
-            .env_clear()
-            .envs(env)
-            .current_dir(&invocation.cwd)
-            .stdin(Stdio::null());
-        let jobserver = invocation
-            .jobserver
-            .then(|| jobserver::Pipe::receive(&Self::digest(&request_bytes)))
-            .transpose()?;
-        if let Some(pipe) = &jobserver {
-            pipe.configure(&mut command);
-        }
-        eprintln!(
-            "DYNDRV_STOCK_COMPILER_START {}",
-            serde_json::json!({
-                "monotonicSeconds": Self::monotonic_seconds()?,
-                "program": command.get_program().as_bytes(),
-                "arguments": command.get_args().map(OsStrExt::as_bytes).collect::<Vec<_>>(),
-                "cwd": command.get_current_dir(),
-                "environmentNames": command.get_envs().map(|(name, _)| name.as_bytes()).collect::<Vec<_>>()
-            })
-        );
-        // This builder reaps one compiler. Its waited-child CPU includes
-        // descendants the compiler reaped (such as linkers), but not this
-        // builder's staging, validation, publication or Nix queue time.
-        let (user_before, system_before) = Self::children_cpu()?;
-        let compiler_started = Instant::now();
-        let result = Self::compiler_output(&mut command, invocation.stdin.take(), |line| {
-            metadata::Artifact::emit(line, &invocation.output, &mut std::io::stderr().lock())
-                .map_err(|error| std::io::Error::other(error.to_string()))
-        })?;
-        let compiler_seconds = compiler_started.elapsed().as_secs_f64();
-        let (user_after, system_after) = Self::children_cpu()?;
-        eprintln!(
-            "DYNDRV_STOCK_COMPILER_FINISH {}",
-            serde_json::json!({
-                "monotonicSeconds": Self::monotonic_seconds()?,
-                "seconds": compiler_seconds,
-                "userSeconds": user_after - user_before,
-                "systemSeconds": system_after - system_before,
-                "cpuAccounting": "waited compiler and its reaped descendants; excludes builder and Nix service",
-                "exitCode": result.status.code()
-            })
-        );
-        if invocation.hybrid && !result.status.success() {
-            std::io::stderr().write_all(&result.stderr)?;
-            if result.status.code().is_none() {
-                bail!("hybrid compiler was interrupted with {}", result.status);
-            }
-            // An ordinary compiler failure records only its exit status.
-            // Promotion can quarantine this key without publishing artifacts.
-            fs::create_dir(&output)?;
-            Self::write_json(&output.join("status.json"), &result.status.into_raw())?;
-            return Ok(());
-        }
-        let publication_started = Instant::now();
-        if let Some(products) = products {
-            products.report(&invocation.incremental.as_ref().unwrap().directory)?;
-        }
-        let source_verification_started = Instant::now();
-        let mut verifier = Verifier::default();
-        for (destination, input) in &invocation.trees {
-            if destination != input {
-                verifier.verify_unchanged(input, destination, &invocation.writable(destination))?;
-            }
-        }
-        let source_verification_seconds = source_verification_started.elapsed().as_secs_f64();
-        let dependency_verification_started = Instant::now();
-        for (target, input) in &invocation.dependencies {
-            if !verifier.same_contents(target, input)? {
-                bail!("compiler changed dependency input")
-            }
-        }
-        let dependency_verification_seconds =
-            dependency_verification_started.elapsed().as_secs_f64();
-        let artifact_publication_started = Instant::now();
-        // Nix may mount /tmp and /build on different filesystems. Keep the
-        // hard-link staging inside the writable output, including when its
-        // parent is a read-only generated input tree.
-        let stage = invocation
-            .output
-            .directory()
-            .unwrap_or(Path::new("/build"))
-            .join(".dyndrv-result");
-        fs::create_dir(&stage)?;
-        let artifacts = match &invocation.output {
-            CompilerOutput::Directory(directory) => fs::read_dir(directory)?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect::<std::io::Result<Vec<_>>>()?,
-            CompilerOutput::File(path) if path.try_exists()? => vec![path.clone()],
-            CompilerOutput::File(_) | CompilerOutput::Stdout => Vec::new(),
-        };
-        for artifact in artifacts {
-            if artifact != stage && !invocation.dependencies.contains_key(&artifact) {
-                if !artifact.symlink_metadata()?.is_file() {
-                    bail!("unsupported compiler output directory or special file")
-                }
-                fs::hard_link(&artifact, stage.join(artifact.file_name().unwrap()))?;
-            }
-        }
-        if invocation.hybrid && !hybrid::safe_artifacts(&stage)? {
-            fs::create_dir(&output)?;
-            Self::write_json(&output.join("status.json"), &1)?;
-            return Ok(());
-        }
-        fs::create_dir(&output)?;
-        compile_wrap::publish(&stage, &output.join("artifacts"))?;
-        let artifact_publication_seconds = artifact_publication_started.elapsed().as_secs_f64();
-        let incremental_publication_started = Instant::now();
-        if let Some(state) = &invocation.incremental
-            && !invocation.hybrid
-        {
-            state.publish(&output)?;
-        }
-        if invocation.hybrid {
-            Self::write_json(&output.join(hybrid::DEPENDENCIES), &invocation.dependencies)?;
-        }
-        let incremental_publication_seconds =
-            incremental_publication_started.elapsed().as_secs_f64();
-        fs::write(output.join("stdout"), result.stdout)?;
-        fs::write(output.join("stderr"), result.stderr)?;
-        // A failed compiler result is data, not a failed Nix transport. Cargo
-        // and build scripts receive the actual status after artifact delivery.
-        Self::write_json(&output.join("status.json"), &result.status.into_raw())?;
-        eprintln!(
-            "DYNDRV_STOCK_OUTPUT_PUBLISHED {}",
-            serde_json::json!({
-                "verificationAndPublicationSeconds": publication_started.elapsed().as_secs_f64(),
-                "sourceVerificationSeconds": source_verification_seconds,
-                "dependencyVerificationSeconds": dependency_verification_seconds,
-                "artifactPublicationSeconds": artifact_publication_seconds,
-                "incrementalPublicationSeconds": incremental_publication_seconds
-            })
-        );
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -2761,7 +2255,7 @@ mod tests {
     use std::env;
     use std::fs::{DirBuilder, FileTimes};
     use std::os::unix::fs::DirBuilderExt;
-    use std::process;
+    use std::process::{self, Stdio};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -3941,61 +3435,228 @@ mod tests {
     }
 
     #[test]
-    fn private_target_policy_is_explicit_and_only_selects_the_workspace_placeholder() {
-        let source = PathBuf::from("/build/source");
-        let target = source.join("target");
-        let generated = target.join("generated");
-        let mut invocation = Invocation {
-            trees: BTreeMap::new(),
-            source: source.clone(),
-            target: target.clone(),
-            cwd: source.clone(),
-            output: CompilerOutput::Stdout,
-            incremental: None,
-            hybrid: false,
-            jobserver: false,
-            source_overlay: true,
-            private_target: false,
-            program: Vec::new(),
-            arguments: Vec::new(),
-            stdin: None,
-            environment: Vec::new(),
-            dependencies: BTreeMap::new(),
-        };
-        let copying = serde_json::to_vec(&invocation).unwrap();
-        let request = serde_json::to_value(&invocation).unwrap();
-        assert!(request.get("artifact_delivery").is_none());
-        assert!(matches!(
-            invocation.writable(&source).as_slice(),
-            [source_wrap::Writable::Directory(path), source_wrap::Writable::ScratchDirectory(cwd)]
-                if **path == target && **cwd == source
-        ));
-        invocation.private_target = true;
-        let private = serde_json::to_vec(&invocation).unwrap();
-        assert_ne!(Backend::digest(&copying), Backend::digest(&private));
+    fn builder_selection_never_enters_the_compiler_environment() {
+        let mut fixture = ArtifactFixture::new();
+        let variables = [("CARGO_PKG_NAME", "fixture"), (builder::VARIABLE, "/any")]
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)));
         assert!(
-            serde_json::from_slice::<Invocation>(&private)
-                .unwrap()
-                .private_target
+            fixture
+                .prepared
+                .compiler_environment(variables.clone())
+                .is_err(),
+            "ordinary names still require an explicit policy"
         );
-        assert!(matches!(
-            invocation.writable(&source).as_slice(),
-            [source_wrap::Writable::EmptyDirectory(path), source_wrap::Writable::ScratchDirectory(cwd)]
-                if **path == target && **cwd == source
-        ));
-        invocation.output = CompilerOutput::Directory(generated.join("outputs"));
-        assert!(matches!(
-            invocation.writable(&generated).as_slice(),
-            [source_wrap::Writable::Directory(path)] if path.starts_with(&generated)
-        ));
-        invocation.output = CompilerOutput::File(generated.join("output"));
-        assert!(matches!(
-            invocation.writable(&generated).as_slice(),
-            [source_wrap::Writable::File(_)]
-        ));
-        invocation.target = PathBuf::from("/build/external-target");
-        invocation.output = CompilerOutput::Directory(invocation.target.join("deps"));
-        assert!(invocation.writable(&source).is_empty());
+        // A broad caller policy must not turn driver configuration into a key.
+        fixture.prepared.config.environment_prefixes = vec!["CARGO_".into()];
+        assert_eq!(
+            fixture.prepared.compiler_environment(variables).unwrap(),
+            [(b"CARGO_PKG_NAME".to_vec(), b"fixture".to_vec())]
+        );
+    }
+
+    fn canonical_drv(builder: &str, hybrid: bool) -> CanonicalDrv {
+        let store = |name: &str| {
+            PathBuf::from(format!(
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-{name}"
+            ))
+        };
+        let target = PathBuf::from("/build/target");
+        let dependency = store("dependency");
+        let invocation = Invocation {
+            trees: BTreeMap::from([("/build/source".into(), store("source"))]),
+            source: "/build/source".into(),
+            target: target.clone(),
+            cwd: "/build/source".into(),
+            output: CompilerOutput::Directory(target.join("deps")),
+            incremental: None,
+            hybrid,
+            jobserver: false,
+            source_overlay: false,
+            private_target: false,
+            program: store("rustc").join("bin/rustc").into_os_string().into_vec(),
+            arguments: vec![b"--crate-name".to_vec(), b"fixture".to_vec()],
+            stdin: None,
+            environment: vec![(b"CARGO_PKG_NAME".to_vec(), b"fixture".to_vec())],
+            dependencies: BTreeMap::from([(
+                target.join("deps/libdependency.rmeta"),
+                dependency.join("artifacts/libdependency.rmeta"),
+            )]),
+        };
+        CanonicalDrv::new(
+            &invocation,
+            Path::new(builder),
+            BTreeSet::from([Backend::store_path(&store("glibc")).unwrap()]),
+            &BTreeMap::from([(
+                Backend::store_path(&dependency).unwrap(),
+                RecipeIdentity {
+                    drv: Backend::store_path(&store("dependency.drv")).unwrap(),
+                    hash: [7; 32],
+                },
+            )]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compiler_keys_change_only_with_the_builder_for_identical_inputs() {
+        const BUILDER: &str = "/nix/store/00000000000000000000000000000000-cargo-dyndrv-builder-0.1.0/bin/cargo-dyndrv-builder";
+        const REBUILT: &str = "/nix/store/11111111111111111111111111111111-cargo-dyndrv-builder-0.1.0/bin/cargo-dyndrv-builder";
+        for hybrid in [true, false] {
+            let first = canonical_drv(BUILDER, hybrid);
+            let repeated = canonical_drv(BUILDER, hybrid);
+            assert_eq!(first.request, repeated.request);
+            assert_eq!(first.request_path, repeated.request_path);
+            assert_eq!(first.path, repeated.path);
+            assert_eq!(first.expected_out, repeated.expected_out);
+            assert_eq!(first.hash, repeated.hash);
+            assert_eq!(first.expected_out.is_some(), hybrid);
+            assert_eq!(first.derivation.builder, BUILDER);
+            assert_eq!(first.derivation.args[0], stock_compile::COMMAND);
+
+            let rebuilt = canonical_drv(REBUILT, hybrid);
+            assert_eq!(first.request, rebuilt.request);
+            assert_ne!(first.request_path, rebuilt.request_path);
+            assert_ne!(first.path, rebuilt.path);
+            assert!(!hybrid || first.expected_out != rebuilt.expected_out);
+        }
+    }
+
+    #[test]
+    fn compiler_keys_do_not_depend_on_the_driver_in_the_compiler_path() {
+        const BUILDER: &str = "/nix/store/33333333333333333333333333333333-cargo-dyndrv-builder-0.1.0/bin/cargo-dyndrv-builder";
+        const DRIVERS: [&str; 2] = [
+            "/nix/store/00000000000000000000000000000000-cargo-dyndrv-0.1.0",
+            "/nix/store/11111111111111111111111111111111-cargo-dyndrv-0.1.0",
+        ];
+        const TOOLS: &str = "/nix/store/22222222222222222222222222222222-tools/bin";
+        let mut fixture = ArtifactFixture::new();
+        let rustc = which::which("rustc").unwrap().canonicalize().unwrap();
+        fixture.prepared.config.environment_names = BTreeSet::from(["PATH".into()]);
+        fixture.prepared.compiler_inputs = Some(CompilerInputs {
+            trees: BTreeMap::from([(
+                fixture.prepared.config.source.clone(),
+                "/nix/store/44444444444444444444444444444444-source".into(),
+            )]),
+            builder_store: BUILDER.into(),
+        });
+        let args = [
+            OsString::from("--out-dir"),
+            fixture.prepared.config.target.join("deps").into(),
+        ];
+        let plan = |path: &str, driver: Option<&str>| {
+            let driver = driver.map(|path| Backend::store_path(Path::new(path)).unwrap());
+            let invocation = fixture
+                .prepared
+                .invocation(
+                    rustc.as_os_str(),
+                    &args,
+                    "rustc-wrapper",
+                    [("PATH".into(), path.into())],
+                    driver.as_ref(),
+                )
+                .unwrap();
+            let recipe = CanonicalDrv::new(
+                &invocation,
+                Path::new(BUILDER),
+                BTreeSet::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            (invocation.environment, recipe)
+        };
+        let compiler = rustc.parent().unwrap().to_str().unwrap();
+        let paths = DRIVERS.map(|driver| format!("{compiler}:{driver}/bin:{TOOLS}"));
+        let [first, second] = [0, 1].map(|index| plan(&paths[index], Some(DRIVERS[index])));
+        let expected = format!("{compiler}:{TOOLS}");
+        assert_eq!(first.0, [(b"PATH".to_vec(), expected.into_bytes())]);
+        assert_eq!(first.0, second.0);
+        let (first, second) = (first.1, second.1);
+        assert_eq!(first.request, second.request);
+        assert_eq!(first.request_path, second.request_path);
+        assert_eq!(first.references, second.references);
+        assert_eq!(first.path, second.path);
+        assert_eq!(first.expected_out, second.expected_out);
+        let request = String::from_utf8(first.request).unwrap();
+        for driver in DRIVERS {
+            // Invocations serialize environment values as byte arrays.
+            let bytes = serde_json::to_string(driver.as_bytes()).unwrap();
+            assert!(!request.contains(bytes.trim_matches(['[', ']'])));
+            let driver = Backend::store_path(Path::new(driver)).unwrap();
+            assert!(!first.references.contains(&driver));
+        }
+        // Without the removal, these paths do change every key.
+        let [first, second] = [0, 1].map(|index| plan(&paths[index], None).1);
+        assert_ne!(first.request, second.request);
+        assert_ne!(first.path, second.path);
+    }
+
+    // Any change here makes every cached compiler unit unreachable. Update the
+    // expected paths only for an intended change to the request or derivation.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn compiler_keys_match_previously_published_derivations() {
+        let recipe = canonical_drv(
+            "/nix/store/00000000000000000000000000000000-cargo-dyndrv-builder-0.1.0/bin/cargo-dyndrv-builder",
+            true,
+        );
+        assert_eq!(
+            recipe.path.to_base_path(),
+            "x2jj07rr4rq1kakh2kj2041idni63087-stock-cargo-7e7c60f31a58d4117bb81f55.drv"
+        );
+        assert_eq!(
+            recipe.expected_out.unwrap().to_base_path(),
+            "viywk3wi5a5820sff3sa1r798jf5kqzx-stock-cargo-7e7c60f31a58d4117bb81f55"
+        );
+    }
+
+    #[test]
+    fn sandbox_store_paths_and_digests_agree_with_harmonia() {
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let long = "n".repeat(211);
+        for (name, valid) in [
+            (format!("{hash}-name"), true),
+            (format!("{hash}-a+b-c_d?e=f.g"), true),
+            (format!("{hash}-{long}"), true),
+            (format!("{hash}-{long}n"), false),
+            (format!("{hash}-"), false),
+            (hash.into(), false),
+            (format!("{hash}_name"), false),
+            (format!("{hash}-na me"), false),
+            (format!("{hash}-na\u{e9}me"), false),
+            (format!("{}-name", hash.to_uppercase()), false),
+            (format!("{}e-name", &hash[1..]), false),
+            (format!("{}-name", &hash[1..]), false),
+            (format!("\u{e9}{}-name", &hash[1..]), false),
+            ("name".into(), false),
+        ] {
+            let path = Path::new("/nix/store").join(&name).join("bin/tool");
+            assert_eq!(
+                StorePath::from_base_path(&name).is_ok(),
+                valid,
+                "harmonia: {name}"
+            );
+            assert_eq!(stock_compile::store_name(&path).is_ok(), valid, "{name}");
+            assert_eq!(
+                Backend::store_path(&path)
+                    .ok()
+                    .map(|p| p.to_absolute_path(&StoreDir::default())),
+                stock_compile::store_path(&path).ok(),
+                "{name}"
+            );
+        }
+        for path in ["/nix/store", "/nix/store/..", "/tmp/store", "nix/store/x"] {
+            assert!(
+                stock_compile::store_name(Path::new(path)).is_err(),
+                "{path}"
+            );
+        }
+        for bytes in [b"".as_slice(), b"request", &[0, 255, 10]] {
+            use harmonia_utils_hash::HashFormat;
+            assert_eq!(
+                stock_compile::digest(bytes),
+                SHA256.digest(bytes).as_base16().as_bare().to_string()
+            );
+        }
     }
 
     #[test]
@@ -4475,42 +4136,6 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
-
-    #[test]
-    fn explicit_probe_outputs_require_one_owned_location_and_metadata_only() {
-        let parse = |args: &[&str]| {
-            CompilerOutput::from_args(
-                &args.iter().map(OsString::from).collect::<Vec<_>>(),
-                Path::new("/tmp/target"),
-            )
-        };
-        assert!(matches!(
-            parse(&["--emit=metadata", "-o", "-"]).unwrap(),
-            CompilerOutput::Stdout
-        ));
-        assert!(matches!(
-            parse(&["--emit=metadata", "-o", "/tmp/target/out/probe"]).unwrap(),
-            CompilerOutput::File(_)
-        ));
-        assert!(matches!(
-            parse(&["--out-dir", "/tmp/target/deps"]).unwrap(),
-            CompilerOutput::Directory(_)
-        ));
-        for args in [
-            vec!["--emit=metadata", "-o"],
-            vec!["--emit=metadata", "-o", "relative"],
-            vec!["--emit=metadata", "-o", "/tmp/elsewhere"],
-            vec!["--emit=metadata", "-o", "/tmp/target/../escape"],
-            vec!["--emit=metadata", "-o", "/tmp/target"],
-            vec!["--emit=metadata", "-o", "-", "--out-dir", "/tmp/target/out"],
-            vec!["--emit=metadata", "-o", "-", "-o", "-"],
-            vec!["--emit=metadata,link", "-o", "-"],
-            vec!["--emit=metadata", "--emit=metadata=/tmp/other", "-o", "-"],
-            vec!["--crate-type=rlib", "-o", "-"],
-        ] {
-            assert!(parse(&args).is_err(), "{args:?}");
-        }
-    }
     #[test]
     fn only_noncompiling_queries_bypass_the_builder() {
         let probe = |args: &[&str]| {
@@ -4571,44 +4196,5 @@ mod tests {
         assert!(!probe("other", &["-vV"]));
         assert!(probe("rustdoc", &["-vV"]));
         assert!(!probe("rustdoc", &["--test", "input.rs"]));
-    }
-
-    #[test]
-    fn compiler_stdin_preserves_bytes_without_output_pipe_deadlock() {
-        let input = vec![b'x'; 262_144];
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "head -c 131072 /dev/zero >&2; cat"]);
-        let result =
-            Backend::compiler_output(&mut command, Some(input.clone()), |_| Ok(())).unwrap();
-        assert!(result.status.success());
-        assert_eq!(result.stdout, input);
-        assert_eq!(result.stderr, vec![0; 131_072]);
-        let mut early_exit = Command::new("/bin/sh");
-        early_exit.args(["-c", "exit 23"]);
-        let result =
-            Backend::compiler_output(&mut early_exit, Some(vec![0; 1_048_576]), |_| Ok(()))
-                .unwrap();
-        assert_eq!(result.status.code(), Some(23));
-    }
-
-    #[test]
-    fn abandoning_a_stream_kills_and_reaps_its_child() {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "printf 'ready\\n' >&2; exec sleep 30"]);
-        let mut process = CapturedProcess::spawn(&mut command, None).unwrap();
-        let pid = process.child.id();
-        assert_eq!(process.line().unwrap(), b"ready\n");
-        drop(process);
-        let mut status = 0;
-        // SAFETY: status is a valid writeable integer; only our recorded child
-        // PID is queried, and WNOHANG prevents waiting for any other process.
-        assert_eq!(
-            unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
     }
 }

@@ -1,0 +1,23 @@
+[package]
+name = "stock-compile"
+version = "0.1.0"
+edition = "2024"
+description = "Run one immutable compiler invocation inside a private Nix sandbox"
+
+# Everything here is part of every cached compiler derivation's identity. Keep
+# this crate outside the root workspace, with its own lock file, so changing the
+# driver or its dependencies cannot rebuild the sandbox builder.
+[[bin]]
+name = "cargo-dyndrv-builder"
+path = "src/main.rs"
+
+[dependencies]
+compile-wrap = { path = "../compile-wrap" }
+data-encoding = "2.11.1"
+eyre = "0.6.14"
+libc = "0.2.189"
+memchr = "2.8.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+source-wrap = { path = "../source-wrap" }

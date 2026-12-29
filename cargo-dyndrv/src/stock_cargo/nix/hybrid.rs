@@ -1,15 +1,14 @@
 //! Native Cargo owns the mutable target. Only the promoter writes to Nix.
 use super::*;
 use crate::source::{WorkspaceFiles, resolve_target_directory};
-use memchr::memmem::Finder;
 use serde_json::Value;
 use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
+use stock_compile::{DEPENDENCIES, GENERATED_OUT, safe_artifacts};
 
 pub(in crate::stock_cargo) const WRAPPER: &str = "dyndrv-hybrid-rustc";
-pub(super) const DEPENDENCIES: &str = "hybrid-dependencies.json";
 pub(in crate::stock_cargo) const SYNCHRONOUS: &str = "CARGO_DYNDRV_HYBRID_SYNCHRONOUS";
 mod batch;
 mod dep_info;
@@ -27,7 +26,6 @@ const CONFIG: &str = "CARGO_DYNDRV_HYBRID_CONFIG";
 const TARGET: &str = "/build/.cargo-dyndrv-target";
 const DEP_ROOT: &str = "/build/.cargo-dyndrv-target/deps";
 const TRACKED_VIEW: &str = "CARGO_DYNDRV_HYBRID_TRACKED_VIEW";
-const GENERATED_OUT: &str = "/build/.cargo-dyndrv-target/generated-out";
 pub(in crate::stock_cargo) const BUILD_DIR: &str = "CARGO_DYNDRV_HYBRID_BUILD_DIR";
 pub(in crate::stock_cargo) const INTERMEDIATE_DIR: &str = "CARGO_DYNDRV_HYBRID_PHYSICAL_BUILD_DIR";
 pub(in crate::stock_cargo) const PHYSICAL_TARGET: &str = "CARGO_DYNDRV_HYBRID_PHYSICAL_TARGET";
@@ -336,8 +334,10 @@ impl Settings {
         command: &mut Command,
         config: &Path,
         state: &Path,
+        builder: &builder::Pin,
     ) -> eyre::Result<SessionDirectory> {
         owned_directory(state)?;
+        // Cargo's wrapper is this driver, never the sandbox builder.
         let executable = std::env::current_exe()?;
         // Store paths already identify immutable binaries. Only a locally built
         // driver needs its executable contents hashed.
@@ -354,6 +354,7 @@ impl Settings {
         let path = state.join(format!("session-{}-{unique}", process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let session = SessionDirectory(path);
+        builder.save(&session.0)?;
         command
             .env("RUSTC_WRAPPER", wrapper)
             .env(CONFIG, config)
@@ -1096,6 +1097,8 @@ impl<'a> Rustc<'a> {
         settings: &Settings,
         state: &Path,
         files: Option<&WorkspaceFiles>,
+        builder: Option<&Path>,
+        driver: Option<&StorePath>,
     ) -> eyre::Result<Promotion> {
         self.artifact_names()?;
         let cwd = std::env::current_dir()?;
@@ -1112,9 +1115,10 @@ impl<'a> Rustc<'a> {
         {
             bail!("compiler must run at its package or workspace root");
         }
-        let builder = std::env::current_exe()?;
+        let builder = builder.ok_or_else(|| {
+            eyre::eyre!("a driver outside the Nix store needs a configured sandbox builder")
+        })?;
         let store_dir = StoreDir::default();
-        Tool::bound(&store_dir, &builder)?;
         let (dependencies, dependency_drvs, provisional_producers) = self.dependencies(settings)?;
         let mut args = self.arguments()?;
         let target = PathBuf::from(TARGET);
@@ -1229,11 +1233,12 @@ impl<'a> Rustc<'a> {
             if name == "OUT_DIR" {
                 value = GENERATED_OUT.as_bytes().to_vec();
             } else if name == "PATH" {
-                value = std::env::join_paths(
+                let path = std::env::join_paths(
                     std::env::split_paths(OsStr::from_bytes(&value))
                         .filter(|path| path.starts_with("/nix/store")),
-                )?
-                .into_vec();
+                )?;
+                let required = [builder, Path::new(self.program)];
+                value = builder::compiler_path(&path, driver, required)?.into_vec();
             } else if name == "LD_LIBRARY_PATH" {
                 let build = std::env::var_os(BUILD_DIR);
                 let target = std::env::var_os("CARGO_TARGET_DIR");
@@ -1264,7 +1269,7 @@ impl<'a> Rustc<'a> {
             socket: settings.socket.clone(),
             real_store: settings.real_store.clone(),
             nix: settings.nix.clone(),
-            builder,
+            builder: builder.to_path_buf(),
             inputs,
             invocation: Invocation {
                 trees,
@@ -1598,49 +1603,6 @@ const CARGO_SESSION_ENVIRONMENT: &[&str] = &[
     "CARGO_BUILD_RUSTFLAGS",
 ];
 
-pub(super) fn safe_artifacts(directory: &Path) -> eyre::Result<bool> {
-    let needle = GENERATED_OUT.as_bytes();
-    let search = Finder::new(needle);
-    let mut buf = vec![0; 128 * 1024 + needle.len()];
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            bail!("unsupported compiler artifact type");
-        }
-        if entry.path().extension() == Some(OsStr::new("d")) {
-            continue;
-        }
-        let mut file = File::open(entry.path())?;
-        let mut carry = 0;
-        loop {
-            let read = file.read(&mut buf[carry..])?;
-            if read == 0 {
-                break;
-            }
-            let end = carry + read;
-            if search.find(&buf[..end]).is_some() {
-                return Ok(false);
-            }
-            carry = end.min(needle.len() - 1);
-            buf.copy_within(end - carry..end, 0);
-        }
-    }
-    Ok(true)
-}
-
-pub(super) fn dependencies_built(dependencies: &Dependencies) -> eyre::Result<bool> {
-    let mut checked = BTreeSet::new();
-    for input in dependencies.values() {
-        let root = Backend::store_path(input)?.to_absolute_path(&StoreDir::default());
-        if checked.insert(root.clone())
-            && serde_json::from_slice::<i32>(&fs::read(root.join("status.json"))?)? != 0
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 pub(in crate::stock_cargo) fn trace(message: &str) {
     if let Some(path) = std::env::var_os("CARGO_DYNDRV_HYBRID_TRACE") {
         let _ = OpenOptions::new()
@@ -1693,10 +1655,19 @@ pub(in crate::stock_cargo) fn wrapper(arguments: &[OsString]) -> eyre::Result<()
     let workspace_files: Option<WorkspaceFiles> = fs::read(session.join("workspace-files.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    // A failed attempt compiles natively, so resolve the builder outside it.
+    let builder = builder::Pin::load(&session)?;
+    let driver = builder::driver_store()?;
     let attempt = (|| -> eyre::Result<_> {
         let unit = Rustc::inspect(program, args)?;
         let state = state()?;
-        let promotion = unit.plan(&settings, &state, workspace_files.as_ref())?;
+        let promotion = unit.plan(
+            &settings,
+            &state,
+            workspace_files.as_ref(),
+            builder.as_deref(),
+            driver.as_ref(),
+        )?;
         let recipe = promotion.recipe()?;
         let expected = recipe
             .expected_out
@@ -2009,5 +1980,134 @@ mod tests {
         assert!(settings.allows_session_environment("NO_SYMBOLICA_OEM_LICENSE"));
         assert!(!settings.allows_session_environment("UNRELATED_HOST_VAR"));
         assert!(!settings.allows_session_environment("CARGO_PKG_NAME"));
+    }
+
+    // Planning reads the process environment and directory, so each plan runs
+    // in its own process, as it does under Cargo.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_child() {
+        let Some(result) = std::env::var_os("DYNDRV_TEST_PLAN_RESULT") else {
+            return;
+        };
+        let workspace = std::env::current_dir().unwrap();
+        let state = workspace.with_file_name("state");
+        let settings = Settings {
+            socket: "/nonexistent/socket".into(),
+            real_store: "/".into(),
+            nix: "nix".into(),
+            workspace: workspace.clone(),
+            logical_workspace: workspace.clone(),
+            inputs: BTreeSet::new(),
+            package_store_inputs: BTreeMap::new(),
+            omitted_names: BTreeSet::new(),
+            omitted_prefixes: Vec::new(),
+            included_names: BTreeSet::new(),
+            allow_untracked_workspace: true,
+        };
+        let files = WorkspaceFiles::scan(&workspace, &[], true).unwrap();
+        let driver = std::env::var_os("DYNDRV_TEST_PLAN_DRIVER")
+            .map(|path| Backend::store_path(Path::new(&path)).unwrap());
+        let rustc = std::env::var_os("DYNDRV_TEST_PLAN_RUSTC").unwrap();
+        let out = workspace.with_file_name("target").join("deps");
+        let args = [
+            "--crate-name",
+            "fixture",
+            "src/lib.rs",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "extra-filename=-1",
+            "--out-dir",
+            out.to_str().unwrap(),
+        ]
+        .map(OsString::from);
+        let promotion = Rustc::inspect(&rustc, &args)
+            .unwrap()
+            .plan(
+                &settings,
+                &state,
+                files.as_ref(),
+                Some(Path::new(env!("BUILD_WRAP"))),
+                driver.as_ref(),
+            )
+            .unwrap();
+        let recipe = promotion.recipe().unwrap();
+        let path = promotion
+            .invocation
+            .environment
+            .iter()
+            .find(|(name, _)| name == b"PATH")
+            .map(|(_, value)| String::from_utf8(value.clone()).unwrap());
+        let plan = serde_json::json!({
+            "path": path,
+            "inputs": promotion.inputs,
+            "request": String::from_utf8(recipe.request).unwrap(),
+            "drv": recipe.path,
+            "expected_out": recipe.expected_out.unwrap(),
+        });
+        fs::write(result, serde_json::to_vec(&plan).unwrap()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plans_do_not_depend_on_the_driver_in_the_compiler_path() {
+        const DRIVERS: [&str; 2] = [
+            "/nix/store/00000000000000000000000000000000-cargo-dyndrv-0.1.0",
+            "/nix/store/11111111111111111111111111111111-cargo-dyndrv-0.1.0",
+        ];
+        const TOOLS: &str = "/nix/store/22222222222222222222222222222222-tools/bin";
+        let temporary = temporary();
+        let root = temporary.0.canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(workspace.join("src/lib.rs"), "").unwrap();
+        let rustc = which::which("rustc").unwrap().canonicalize().unwrap();
+        let compiler = rustc.parent().unwrap().to_str().unwrap();
+        let result = root.join("plan.json");
+        let plan = |path: &str, driver: Option<&str>| -> Value {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            if let Some(driver) = driver {
+                command.env("DYNDRV_TEST_PLAN_DRIVER", driver);
+            } else {
+                command.env_remove("DYNDRV_TEST_PLAN_DRIVER");
+            }
+            let output = command
+                .args(["--exact", "stock_cargo::nix::hybrid::tests::plan_child"])
+                .env_remove("OUT_DIR")
+                .env("PATH", path)
+                .env("CARGO_MANIFEST_DIR", &workspace)
+                .env("DYNDRV_TEST_PLAN_RUSTC", &rustc)
+                .env("DYNDRV_TEST_PLAN_RESULT", &result)
+                .current_dir(&workspace)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let plan = serde_json::from_slice(&fs::read(&result).unwrap()).unwrap();
+            fs::remove_file(&result).unwrap();
+            plan
+        };
+        let paths = DRIVERS.map(|driver| format!("{compiler}:{driver}/bin:{TOOLS}"));
+        let [first, second] = [0, 1].map(|index| plan(&paths[index], Some(DRIVERS[index])));
+        assert_eq!(first, second);
+        assert_eq!(first["path"], format!("{compiler}:{TOOLS}"));
+        // The driver leaves no trace: the key equals one planned without it.
+        assert_eq!(
+            first,
+            plan(&format!("{compiler}:{TOOLS}"), Some(DRIVERS[0]))
+        );
+        let text = first.to_string();
+        assert!(text.contains("22222222222222222222222222222222-tools"));
+        for driver in DRIVERS {
+            let name = driver.strip_prefix("/nix/store/").unwrap();
+            assert!(!text.contains(name), "{text}");
+        }
+        // Without the removal, these paths do change every key.
+        let [first, second] = [0, 1].map(|index| plan(&paths[index], None));
+        for key in ["path", "inputs", "request", "drv", "expected_out"] {
+            assert_ne!(first[key], second[key], "{key}");
+        }
     }
 }

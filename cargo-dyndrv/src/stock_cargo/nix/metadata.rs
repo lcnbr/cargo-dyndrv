@@ -1,103 +1,15 @@
-//! Bounded, integrity-checked metadata delivery over stock Nix build logs.
+//! Receive integrity-checked metadata from the sandbox builder's Nix logs.
 use super::{Backend, CompilerOutput};
 use color_eyre::eyre::{self, bail};
 use data_encoding::BASE64;
-use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::PathBuf};
-
-pub(super) const PREFIX: &str = "DYNDRV_STOCK_METADATA ";
-const CHUNK: usize = 16 * 1024;
-const LIMIT: usize = 512 * 1024 * 1024;
-
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-enum Frame {
-    Start {
-        path: PathBuf,
-        size: usize,
-        digest: String,
-        notification: Vec<u8>,
-    },
-    Chunk {
-        index: usize,
-        data: String,
-    },
-    End,
-}
+use std::path::PathBuf;
+pub(super) use stock_compile::metadata::PREFIX;
+use stock_compile::metadata::{CHUNK, Frame, LIMIT, announced_path};
 
 pub(super) struct Artifact {
     pub path: PathBuf,
     pub bytes: Vec<u8>,
     pub notification: Vec<u8>,
-}
-
-impl Artifact {
-    fn path(line: &[u8], output: &CompilerOutput) -> eyre::Result<Option<PathBuf>> {
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
-            return Ok(None);
-        };
-        if value["$message_type"] != "artifact" || value["emit"] != "metadata" {
-            return Ok(None);
-        }
-        let Some(path) = value["artifact"].as_str() else {
-            bail!("metadata notification lacks artifact path")
-        };
-        let path = PathBuf::from(path);
-        Backend::scratch(&path)?;
-        if !matches!(output, CompilerOutput::Directory(directory) if path.parent() == Some(directory.as_path()))
-            || path
-                .extension()
-                .is_none_or(|extension| extension != "rmeta")
-        {
-            bail!("metadata notification escapes declared output");
-        }
-        Ok(Some(path))
-    }
-
-    pub fn emit(line: &[u8], output: &CompilerOutput, log: &mut impl Write) -> eyre::Result<()> {
-        let Some(path) = Self::path(line, output)? else {
-            return Ok(());
-        };
-        if !path.symlink_metadata()?.is_file() {
-            bail!("metadata must be a regular file")
-        }
-        let size = usize::try_from(path.metadata()?.len())?;
-        if size > LIMIT {
-            bail!("metadata exceeds transport limit")
-        }
-        let bytes = fs::read(&path)?;
-        if bytes.len() != size {
-            bail!("metadata changed while reading")
-        }
-        Self::frame(
-            &Frame::Start {
-                path,
-                size,
-                digest: Backend::digest(&bytes),
-                notification: line.to_vec(),
-            },
-            log,
-        )?;
-        for (index, bytes) in bytes.chunks(CHUNK).enumerate() {
-            Self::frame(
-                &Frame::Chunk {
-                    index,
-                    data: BASE64.encode(bytes),
-                },
-                log,
-            )?;
-        }
-        Self::frame(&Frame::End, log)?;
-        log.flush()?;
-        Ok(())
-    }
-
-    fn frame(frame: &Frame, log: &mut impl Write) -> eyre::Result<()> {
-        write!(log, "{PREFIX}")?;
-        serde_json::to_writer(&mut *log, frame)?;
-        log.write_all(b"\n")?;
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -125,7 +37,7 @@ impl Receiver {
             } => {
                 if self.pending.is_some()
                     || size > LIMIT
-                    || Artifact::path(&notification, output)? != Some(path.clone())
+                    || announced_path(&notification, output)? != Some(path.clone())
                 {
                     bail!("invalid metadata transfer header");
                 }
@@ -181,6 +93,9 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use stock_compile::metadata::emit;
+
     #[test]
     fn transport_preserves_binary_bytes_and_rejects_corrupt_or_incomplete_frames() {
         let root =
@@ -195,7 +110,7 @@ mod tests {
         )
         .unwrap();
         let mut encoded = Vec::new();
-        Artifact::emit(&notification, &output, &mut encoded).unwrap();
+        emit(&notification, &output, &mut encoded).unwrap();
         let text = String::from_utf8(encoded).unwrap();
         let frames: Vec<_> = text
             .lines()

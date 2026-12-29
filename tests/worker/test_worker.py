@@ -190,6 +190,63 @@ class WorkerPolicyTests(unittest.TestCase):
             ):
                 worker.Worker(root, root, "check", ["check"])
 
+    def test_builder_override_is_resolved_and_must_be_a_store_executable(self):
+        executable = os.path.realpath(sys.executable)
+        store = worker.store_root(executable)
+        if store is None:
+            self.skipTest("requires an interpreter from the Nix store")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "environment.json").write_text(
+                json.dumps({"environment": {worker.BUILDER: "/bootstrap/builder"}})
+            )
+            link, local = root / "link", root / "local"
+            link.symlink_to(executable)
+            local.write_text("")
+            local.chmod(0o700)
+
+            def select(value):
+                environment = {"CARGO_DYNDRV_STATE": str(root / "state")}
+                if value is not None:
+                    environment[worker.BUILDER] = str(value)
+                with (
+                    mock.patch.dict(os.environ, environment, clear=True),
+                    mock.patch.object(worker, "Daemon"),
+                    mock.patch.object(worker, "private_directory"),
+                ):
+                    runner = worker.Worker(root, root, "check", ["check"])
+                selected = runner.environment[worker.BUILDER]
+                self.assertFalse(
+                    runner.compiler_environment_name(
+                        worker.BUILDER, runner.runtime_names
+                    )
+                )
+                return selected, runner
+
+            # The caller overrides the bootstrap, unless its value is empty.
+            for value in (None, ""):
+                self.assertEqual(select(value)[0], "/bootstrap/builder")
+            for value in (link, executable):
+                selected, runner = select(value)
+                self.assertEqual(selected, str(value))
+                runner.select_builder()
+                self.assertEqual(runner.environment[worker.BUILDER], executable)
+            for value in (
+                "relative-builder",
+                root / "missing",
+                local,
+                Path(executable).parent,
+                "/nix/store/" + "0" * 32 + "-missing/bin/builder",
+                # Lexically the executable, but its path cannot be followed.
+                f"{store}/missing/..{executable.removeprefix(store)}",
+                f"{executable}/../{Path(executable).name}",
+            ):
+                with (
+                    self.subTest(value=value),
+                    self.assertRaisesRegex(ValueError, worker.BUILDER),
+                ):
+                    select(value)[1].select_builder()
+
     def test_phase_timings_include_failed_work_and_preserve_execution_seconds(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "last-run.json"
@@ -576,6 +633,8 @@ class WorkerRetentionTests(unittest.TestCase):
         self.snapshot_paths = ["/nix/store/compiler-output"]
         self.hooks = {}
         self.extra_runtime = {}
+        self.runtime_prefixes = ()
+        self.driver = "/tools/driver"
 
     def retain(self, references, owner, *, replace=False):
         roots = self.state / "roots" / owner
@@ -622,7 +681,7 @@ class WorkerRetentionTests(unittest.TestCase):
             self.assertEqual(command[0], "post-hook")
 
     def run_worker(self, action="check"):
-        runner = worker.Worker.__new__(worker.Worker)
+        runner = self.runner = worker.Worker.__new__(worker.Worker)
         runner.mode = "nix"
         runner.bootstrap = self.bootstrap
         runner.workspace = self.workspace
@@ -635,7 +694,7 @@ class WorkerRetentionTests(unittest.TestCase):
             "environment": {},
             "runtime_path": "/tools",
             "cargo": "/tools/cargo",
-            "driver": "/tools/driver",
+            "driver": str(self.driver),
             "rustdoc": "/tools/rustdoc",
             "nix": "/tools/nix",
             "inputs": ["/nix/store/compiler-input"],
@@ -645,10 +704,14 @@ class WorkerRetentionTests(unittest.TestCase):
         runner.workspace_names = runner.layout_names = runner.runtime_names = (
             runner.private_names
         ) = set()
-        runner.runtime_prefixes = ()
+        runner.runtime_prefixes = self.runtime_prefixes
         runner.source_overlay = False
         runner.artifact_delivery = "copy"
         return runner.run()
+
+    @property
+    def backend(self):
+        return json.loads((self.policy / "backend.json").read_text())
 
     @property
     def policy(self):
@@ -661,6 +724,58 @@ class WorkerRetentionTests(unittest.TestCase):
     @property
     def checkpoint(self):
         return self.policy / "retention.json"
+
+    def store_executable(self):
+        # Any real store executable can stand in for a builder or driver. The
+        # package build's Python comes from the store.
+        executable = os.path.realpath(sys.executable)
+        root = worker.store_root(executable)
+        if root is None:
+            self.skipTest("requires an interpreter from the Nix store")
+        return executable, root
+
+    def test_builder_link_provisions_its_store_target_but_is_no_compiler_input(self):
+        executable, root = self.store_executable()
+        link = self.directory / "profile-builder"
+        link.symlink_to(executable)
+        self.runtime_prefixes = ("CARGO_DYNDRV_",)
+        self.extra_runtime = {worker.BUILDER: str(link)}
+        self.run_worker()
+        self.assertEqual(self.runner.environment[worker.BUILDER], executable)
+        self.assertIn(root, self.daemon.provision.call_args.args[0])
+        self.assertNotIn(root, self.backend["inputs"])
+        self.assertIn(worker.BUILDER, self.backend["omitted_environment_names"])
+
+    def test_unusable_builder_stops_compilation_but_not_cleanup(self):
+        self.extra_runtime = {worker.BUILDER: str(self.directory / "missing")}
+        with self.assertRaisesRegex(ValueError, worker.BUILDER):
+            self.run_worker()
+        self.daemon.provision.assert_not_called()
+        self.namespace.assert_not_called()
+        self.run_worker("clean")
+
+    def test_driver_on_the_search_path_is_provisioned_but_is_no_compiler_input(self):
+        executable, root = self.store_executable()
+        self.driver = self.directory / "driver"
+        self.driver.symlink_to(executable)
+        profile = self.directory / "profile"
+        profile.symlink_to(Path(executable).parent)
+        tools = "/nix/store/" + "0" * 32 + "-tools"
+        self.extra_runtime = {
+            "PATH": f"{root}/bin:{tools}/bin:{profile}:/missing/bin",
+            "OTHER": f"{tools}/share",
+        }
+        self.run_worker()
+        self.assertEqual(
+            self.runner.compiler_search_path(self.extra_runtime["PATH"]),
+            f"{tools}/bin:/missing/bin",
+        )
+        self.assertLessEqual(
+            {root, tools}, set(self.daemon.provision.call_args.args[0])
+        )
+        self.assertEqual(
+            self.backend["inputs"], sorted(["/nix/store/compiler-input", tools])
+        )
 
     def test_first_command_reconciles_then_warm_reuse_preserves_existing_roots(self):
         def create_runtime():

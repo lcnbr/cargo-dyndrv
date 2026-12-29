@@ -5,233 +5,86 @@ use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    mem::{self, MaybeUninit},
+    mem,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
             net::{UnixListener, UnixStream},
-            process::CommandExt,
         },
     },
     path::{Path, PathBuf},
-    process::Command,
     thread::{self, JoinHandle},
 };
+use stock_compile::jobserver::Pipe;
 
-pub(super) const ROOT: &str = "/dyndrv-jobserver";
-
-pub(super) struct Pipe {
-    fds: [OwnedFd; 2],
+fn from_flags(flags: &OsStr) -> io::Result<Pipe> {
+    let flags = flags
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF8 Cargo jobserver flags"))?;
+    let mut pair = None;
+    for option in flags.split_ascii_whitespace() {
+        if let Some(value) = option
+            .strip_prefix("--jobserver-auth=")
+            .or_else(|| option.strip_prefix("--jobserver-fds="))
+        {
+            let (read, write) = value
+                .split_once(',')
+                .ok_or_else(|| io::Error::other("Cargo jobserver must use pipe descriptors"))?;
+            let parse = |value: &str| {
+                value
+                    .parse::<RawFd>()
+                    .ok()
+                    .filter(|fd| *fd >= 3)
+                    .ok_or_else(|| io::Error::other("invalid Cargo jobserver descriptor"))
+            };
+            let current = [parse(read)?, parse(write)?];
+            if current[0] == current[1] || pair.is_some_and(|old| old != current) {
+                return Err(io::Error::other("conflicting Cargo jobserver descriptors"));
+            }
+            pair = Some(current);
+        }
+    }
+    let pair = pair.ok_or_else(|| io::Error::other("Cargo jobserver pipe is missing"))?;
+    let duplicate = |fd| {
+        // SAFETY: fcntl either duplicates the inherited FD or reports EBADF.
+        let new = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if new < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: this call uniquely owns the newly duplicated FD.
+            Ok(unsafe { OwnedFd::from_raw_fd(new) })
+        }
+    };
+    Pipe::new([duplicate(pair[0])?, duplicate(pair[1])?])
 }
 
-impl Pipe {
-    fn validate(&self) -> io::Result<()> {
-        let mut identity = None;
-        for (fd, access) in self.fds.iter().zip([libc::O_RDONLY, libc::O_WRONLY]) {
-            let mut info = MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: the owned FD is live and fstat initializes info on success.
-            if unsafe { libc::fstat(fd.as_raw_fd(), info.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: fstat succeeded above.
-            let info = unsafe { info.assume_init() };
-            // SAFETY: F_GETFL only reads flags from the live FD.
-            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-            if flags < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let pair = (info.st_dev, info.st_ino);
-            if info.st_mode & libc::S_IFMT != libc::S_IFIFO
-                || flags & libc::O_ACCMODE != access
-                || identity.is_some_and(|old| old != pair)
-            {
-                return Err(io::Error::other(
-                    "jobserver requires matching read/write pipe ends",
-                ));
-            }
-            identity = Some(pair);
-        }
-        Ok(())
-    }
-
-    fn from_flags(flags: &OsStr) -> io::Result<Self> {
-        let flags = flags
-            .to_str()
-            .ok_or_else(|| io::Error::other("non-UTF8 Cargo jobserver flags"))?;
-        let mut pair = None;
-        for option in flags.split_ascii_whitespace() {
-            if let Some(value) = option
-                .strip_prefix("--jobserver-auth=")
-                .or_else(|| option.strip_prefix("--jobserver-fds="))
-            {
-                let (read, write) = value
-                    .split_once(',')
-                    .ok_or_else(|| io::Error::other("Cargo jobserver must use pipe descriptors"))?;
-                let parse = |value: &str| {
-                    value
-                        .parse::<RawFd>()
-                        .ok()
-                        .filter(|fd| *fd >= 3)
-                        .ok_or_else(|| io::Error::other("invalid Cargo jobserver descriptor"))
-                };
-                let current = [parse(read)?, parse(write)?];
-                if current[0] == current[1] || pair.is_some_and(|old| old != current) {
-                    return Err(io::Error::other("conflicting Cargo jobserver descriptors"));
-                }
-                pair = Some(current);
-            }
-        }
-        let pair = pair.ok_or_else(|| io::Error::other("Cargo jobserver pipe is missing"))?;
-        let duplicate = |fd| {
-            // SAFETY: fcntl either duplicates the inherited FD or reports EBADF.
-            let new = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-            if new < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                // SAFETY: this call uniquely owns the newly duplicated FD.
-                Ok(unsafe { OwnedFd::from_raw_fd(new) })
-            }
-        };
-        let pipe = Self {
-            fds: [duplicate(pair[0])?, duplicate(pair[1])?],
-        };
-        pipe.validate()?;
-        Ok(pipe)
-    }
-
-    fn same_user(peer: &UnixStream) -> io::Result<()> {
-        let mut credentials = MaybeUninit::<libc::ucred>::uninit();
-        let mut size = mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: the live socket, output buffer and length have their required types.
-        if unsafe {
-            libc::getsockopt(
-                peer.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                credentials.as_mut_ptr().cast(),
-                &mut size,
-            )
-        } != 0
-        {
+fn send(pipe: &Pipe, peer: &UnixStream) -> io::Result<()> {
+    let mut byte = b'P';
+    let mut vector = libc::iovec {
+        iov_base: (&mut byte as *mut u8).cast(),
+        iov_len: 1,
+    };
+    let mut control = [0usize; 8];
+    // SAFETY: an all-zero msghdr is valid before assigning its pointer fields.
+    let mut message: libc::msghdr = unsafe { mem::zeroed() };
+    message.msg_iov = &mut vector;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    let raw = pipe.fds().each_ref().map(AsRawFd::as_raw_fd);
+    // SAFETY: control is aligned and large enough for one header and two FDs.
+    unsafe {
+        message.msg_controllen = libc::CMSG_SPACE(mem::size_of_val(&raw) as u32) as usize;
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(mem::size_of_val(&raw) as u32) as usize;
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), libc::CMSG_DATA(header).cast(), raw.len());
+        if libc::sendmsg(peer.as_raw_fd(), &message, libc::MSG_NOSIGNAL) != 1 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: getsockopt succeeded and Linux returns a ucred for SO_PEERCRED.
-        if size as usize != mem::size_of::<libc::ucred>()
-            || unsafe { credentials.assume_init().uid != libc::geteuid() }
-        {
-            return Err(io::Error::other(
-                "jobserver requires a private same-user Nix builder",
-            ));
-        }
-        Ok(())
     }
-
-    fn send(&self, peer: &UnixStream) -> io::Result<()> {
-        let mut byte = b'P';
-        let mut vector = libc::iovec {
-            iov_base: (&mut byte as *mut u8).cast(),
-            iov_len: 1,
-        };
-        let mut control = [0usize; 8];
-        // SAFETY: an all-zero msghdr is valid before assigning its pointer fields.
-        let mut message: libc::msghdr = unsafe { mem::zeroed() };
-        message.msg_iov = &mut vector;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        let raw = self.fds.each_ref().map(AsRawFd::as_raw_fd);
-        // SAFETY: control is aligned and large enough for one header and two FDs.
-        unsafe {
-            message.msg_controllen = libc::CMSG_SPACE(mem::size_of_val(&raw) as u32) as usize;
-            let header = libc::CMSG_FIRSTHDR(&message);
-            (*header).cmsg_level = libc::SOL_SOCKET;
-            (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(mem::size_of_val(&raw) as u32) as usize;
-            std::ptr::copy_nonoverlapping(raw.as_ptr(), libc::CMSG_DATA(header).cast(), raw.len());
-            if libc::sendmsg(peer.as_raw_fd(), &message, libc::MSG_NOSIGNAL) != 1 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    fn receive_from(path: &Path, key: &str) -> io::Result<Self> {
-        let mut peer = UnixStream::connect(path)?;
-        Self::same_user(&peer)?;
-        peer.write_all(key.as_bytes())?;
-        let mut byte = 0u8;
-        let mut vector = libc::iovec {
-            iov_base: (&mut byte as *mut u8).cast(),
-            iov_len: 1,
-        };
-        let mut control = [0usize; 8];
-        // SAFETY: an all-zero msghdr is valid before assigning its pointer fields.
-        let mut message: libc::msghdr = unsafe { mem::zeroed() };
-        message.msg_iov = &mut vector;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = mem::size_of_val(&control);
-        // SAFETY: all buffers are live, correctly sized and aligned through recvmsg.
-        let count =
-            unsafe { libc::recvmsg(peer.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut fds = Vec::new();
-        // SAFETY: recvmsg initialized the ancillary headers. Immediately own every
-        // received FD, including malformed/excess responses, so rejection closes it.
-        unsafe {
-            let mut header = libc::CMSG_FIRSTHDR(&message);
-            while !header.is_null() {
-                if (*header).cmsg_level == libc::SOL_SOCKET
-                    && (*header).cmsg_type == libc::SCM_RIGHTS
-                {
-                    let bytes = (*header)
-                        .cmsg_len
-                        .saturating_sub(libc::CMSG_LEN(0) as usize);
-                    for i in 0..bytes / mem::size_of::<RawFd>() {
-                        fds.push(OwnedFd::from_raw_fd(
-                            *libc::CMSG_DATA(header).cast::<RawFd>().add(i),
-                        ));
-                    }
-                }
-                header = libc::CMSG_NXTHDR(&message, header);
-            }
-        }
-        if count != 1 || byte != b'P' || message.msg_flags & libc::MSG_CTRUNC != 0 || fds.len() != 2
-        {
-            return Err(io::Error::other("invalid jobserver descriptor response"));
-        }
-        let pipe = Self {
-            fds: fds.try_into().unwrap(),
-        };
-        pipe.validate()?;
-        Ok(pipe)
-    }
-
-    pub(super) fn receive(key: &str) -> io::Result<Self> {
-        Self::receive_from(&Path::new(ROOT).join(key), key)
-    }
-
-    pub(super) fn configure(&self, command: &mut Command) {
-        let [read, write] = self.fds.each_ref().map(AsRawFd::as_raw_fd);
-        command.env(
-            "CARGO_MAKEFLAGS",
-            format!("-j --jobserver-fds={read},{write} --jobserver-auth={read},{write}"),
-        );
-        // SAFETY: this child-only callback uses only async-signal-safe fcntl.
-        // Pipe remains live through spawn; the parent's CLOEXEC bits stay intact.
-        unsafe {
-            command.pre_exec(move || {
-                for fd in [read, write] {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
+    Ok(())
 }
 
 pub(super) struct Broker {
@@ -327,7 +180,7 @@ impl Broker {
     pub(super) fn from_cargo(directory: &Path, key: &str) -> io::Result<Self> {
         let flags = std::env::var_os("CARGO_MAKEFLAGS")
             .ok_or_else(|| io::Error::other("Cargo did not provide its jobserver"))?;
-        Self::start(directory, key, Pipe::from_flags(&flags)?)
+        Self::start(directory, key, from_flags(&flags)?)
     }
 
     fn ready(fd: RawFd, cancel: &UnixStream) -> io::Result<bool> {
@@ -394,7 +247,7 @@ impl Broker {
             if request.as_slice() != key.as_bytes() {
                 return Err(io::Error::other("jobserver caller request does not match"));
             }
-            pipe.send(&peer)?;
+            send(&pipe, &peer)?;
             return Ok(true);
         }
     }
@@ -427,6 +280,7 @@ mod tests {
     use std::{
         fs::DirBuilder,
         os::unix::fs::{DirBuilderExt, PermissionsExt},
+        process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -452,21 +306,19 @@ mod tests {
             unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
             0
         );
-        Pipe {
-            fds: fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }),
-        }
+        Pipe::new(fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })).unwrap()
     }
 
     fn flags(pipe: &Pipe) -> String {
-        let [read, write] = pipe.fds.each_ref().map(AsRawFd::as_raw_fd);
+        let [read, write] = pipe.fds().each_ref().map(AsRawFd::as_raw_fd);
         format!("-j --jobserver-fds={read},{write} --jobserver-auth={read},{write}")
     }
 
     #[test]
     fn cargo_flags_require_two_matching_pipe_ends() {
         let original = pipe();
-        Pipe::from_flags(OsStr::new(&flags(&original))).unwrap();
-        let [read, write] = original.fds.each_ref().map(AsRawFd::as_raw_fd);
+        from_flags(OsStr::new(&flags(&original))).unwrap();
+        let [read, write] = original.fds().each_ref().map(AsRawFd::as_raw_fd);
         for value in [
             "".into(),
             "-j8".into(),
@@ -477,13 +329,13 @@ mod tests {
             format!("--jobserver-auth={write},{read}"),
             format!("{} --jobserver-auth={write},{read}", flags(&original)),
         ] {
-            assert!(Pipe::from_flags(OsStr::new(&value)).is_err(), "{value}");
+            assert!(from_flags(OsStr::new(&value)).is_err(), "{value}");
         }
         let other = pipe();
         assert!(
-            Pipe::from_flags(OsStr::new(&format!(
+            from_flags(OsStr::new(&format!(
                 "--jobserver-auth={read},{}",
-                other.fds[1].as_raw_fd()
+                other.fds()[1].as_raw_fd()
             )))
             .is_err()
         );
@@ -494,29 +346,29 @@ mod tests {
         let root = root();
         let original = pipe();
         let flags_before = original
-            .fds
+            .fds()
             .each_ref()
             .map(|fd| unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) });
-        let mut writer = File::from(original.fds[1].try_clone().unwrap());
+        let mut writer = File::from(original.fds()[1].try_clone().unwrap());
         writer.write_all(b"x").unwrap();
         let broker = Broker::start(
             &root,
             KEY,
-            Pipe::from_flags(OsStr::new(&flags(&original))).unwrap(),
+            from_flags(OsStr::new(&flags(&original))).unwrap(),
         )
         .unwrap();
         let received = Pipe::receive_from(&broker.path, KEY).unwrap();
         assert!(broker.finish().unwrap());
-        let mut reader = File::from(received.fds[0].try_clone().unwrap());
+        let mut reader = File::from(received.fds()[0].try_clone().unwrap());
         let mut byte = [0];
         reader.read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"x");
-        let mut original_reader = File::from(original.fds[0].try_clone().unwrap());
+        let mut original_reader = File::from(original.fds()[0].try_clone().unwrap());
         assert_eq!(
             original_reader.read(&mut byte).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        File::from(received.fds[1].try_clone().unwrap())
+        File::from(received.fds()[1].try_clone().unwrap())
             .write_all(b"x")
             .unwrap();
         original_reader.read_exact(&mut byte).unwrap();
@@ -524,7 +376,7 @@ mod tests {
         assert_eq!(
             flags_before,
             original
-                .fds
+                .fds()
                 .each_ref()
                 .map(|fd| unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) })
         );
@@ -536,7 +388,7 @@ mod tests {
     fn independent_compilers_share_the_same_token_pool() {
         let root = root();
         let original = pipe();
-        File::from(original.fds[1].try_clone().unwrap())
+        File::from(original.fds()[1].try_clone().unwrap())
             .write_all(b"xy")
             .unwrap();
         let mut clients = Vec::new();
@@ -544,7 +396,7 @@ mod tests {
             let broker = Broker::start(
                 &root,
                 &key,
-                Pipe::from_flags(OsStr::new(&flags(&original))).unwrap(),
+                from_flags(OsStr::new(&flags(&original))).unwrap(),
             )
             .unwrap();
             clients.push(Pipe::receive_from(&broker.path, &key).unwrap());
@@ -552,18 +404,18 @@ mod tests {
         }
         for (client, expected) in clients.iter().zip(b"xy") {
             let mut byte = [0];
-            File::from(client.fds[0].try_clone().unwrap())
+            File::from(client.fds()[0].try_clone().unwrap())
                 .read_exact(&mut byte)
                 .unwrap();
             assert_eq!(byte[0], *expected);
         }
-        let mut reader = File::from(original.fds[0].try_clone().unwrap());
+        let mut reader = File::from(original.fds()[0].try_clone().unwrap());
         assert_eq!(
             reader.read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
         for client in clients {
-            File::from(client.fds[1].try_clone().unwrap())
+            File::from(client.fds()[1].try_clone().unwrap())
                 .write_all(b"x")
                 .unwrap();
         }
@@ -576,13 +428,13 @@ mod tests {
         for partial in [false, true] {
             let root = root();
             let original = pipe();
-            File::from(original.fds[1].try_clone().unwrap())
+            File::from(original.fds()[1].try_clone().unwrap())
                 .write_all(b"x")
                 .unwrap();
             let broker = Broker::start(
                 &root,
                 KEY,
-                Pipe::from_flags(OsStr::new(&flags(&original))).unwrap(),
+                from_flags(OsStr::new(&flags(&original))).unwrap(),
             )
             .unwrap();
             let peer = partial.then(|| {
@@ -593,7 +445,7 @@ mod tests {
             assert!(!broker.finish().unwrap());
             drop(peer);
             let mut byte = [0];
-            File::from(original.fds[0].try_clone().unwrap())
+            File::from(original.fds()[0].try_clone().unwrap())
                 .read_exact(&mut byte)
                 .unwrap();
             assert_eq!(&byte, b"x");
@@ -714,10 +566,10 @@ mod tests {
         assert!(broker.finish().unwrap());
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "test -p /proc/self/fd/$1 && test -p /proc/self/fd/$2 && test -n \"$CARGO_MAKEFLAGS\"", "jobserver"])
-            .args(received.fds.iter().map(|fd| fd.as_raw_fd().to_string()));
+            .args(received.fds().iter().map(|fd| fd.as_raw_fd().to_string()));
         received.configure(&mut command);
         assert!(command.status().unwrap().success());
-        for fd in &received.fds {
+        for fd in received.fds() {
             assert_ne!(
                 unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
                 0

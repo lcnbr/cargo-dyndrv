@@ -426,3 +426,156 @@ fn swallowed_lazy_initialization_failure_is_counted_and_rejects_the_target() {
     assert!(!rejected.status.success());
     fixture.assert_unprepared("rejected-after-swallow", &listener);
 }
+
+#[test]
+fn driver_keeps_the_sandbox_builder_command() {
+    let request = "/nix/store/00000000000000000000000000000000-stock-cargo-invocation.json";
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-dyndrv"))
+        .args(["stock-compile", request])
+        .current_dir("/")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("private Nix /build"));
+}
+
+#[test]
+fn hybrid_cargo_rejects_a_broken_builder_before_starting_cargo() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("hybrid.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "socket": fixture.0.join("daemon.sock"), "real_store": "/",
+            "nix": env!("BUILD_WRAP"), "workspace": fixture.0,
+            "logical_workspace": fixture.0, "inputs": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let program = fixture.script("program", "touch started\n");
+    let started = fixture.0.join("started");
+    let check = |builder: &str, accepted: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-dyndrv"))
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap())
+            .env("CARGO_DYNDRV_STATE", fixture.0.join("state"))
+            .env("CARGO_DYNDRV_BUILDER", builder)
+            .args(["hybrid-cargo", "--config"])
+            .arg(&config)
+            .arg("--")
+            .arg(&program)
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), accepted, "{builder}: {stderr}");
+        assert_eq!(started.exists(), accepted, "{builder}");
+        assert_eq!(!stderr.contains("CARGO_DYNDRV_BUILDER"), accepted);
+        if accepted {
+            fs::remove_file(&started).unwrap();
+        }
+    };
+    let broken = [
+        "/nonexistent/cargo-dyndrv-builder",
+        "cargo-dyndrv-builder",
+        program.to_str().unwrap(),
+    ];
+    for builder in broken {
+        check(builder, false);
+    }
+    check(env!("BUILD_WRAP"), true);
+    // Configuration that forces native compilation does not excuse them.
+    fs::create_dir(fixture.0.join(".cargo")).unwrap();
+    fs::write(
+        fixture.0.join(".cargo/config.toml"),
+        "[env]\nFIXTURE = \"1\"\n",
+    )
+    .unwrap();
+    for builder in broken {
+        check(builder, false);
+    }
+    check(env!("BUILD_WRAP"), true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hybrid_compilers_use_the_pinned_builder_and_never_replace_a_lost_one() {
+    let rustc = env::split_paths(&env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("rustc"))
+        .find(|path| path.is_file())
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let pin = "\"$CARGO_DYNDRV_HYBRID_SESSION/builder.json\"";
+    let collected = "/nix/store/00000000000000000000000000000000-gone/bin/builder";
+    for (tamper, accepted) in [
+        (String::new(), true),
+        (format!("rm {pin}\n"), false),
+        (format!("echo '\"{collected}\"' > {pin}\n"), false),
+    ] {
+        let fixture = Fixture::new();
+        let root = fixture.0.canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(workspace.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+        let output = root.join("deps");
+        fs::create_dir(&output).unwrap();
+        let config = root.join("hybrid.json");
+        fs::write(
+            &config,
+            serde_json::to_vec(&serde_json::json!({
+                "socket": root.join("daemon.sock"), "real_store": "/",
+                "nix": env!("BUILD_WRAP"), "workspace": workspace,
+                "logical_workspace": workspace, "inputs": [],
+                "allow_untracked_workspace": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // The selected link disappears after the launcher has accepted it.
+        let link = root.join("builder");
+        unix_fs::symlink(env!("BUILD_WRAP"), &link).unwrap();
+        let program = fixture.script(
+            "program",
+            &format!(
+                "rm {}\n{tamper}export CARGO_MANIFEST_DIR=\"$PWD\"\n\
+                 exec \"$RUSTC_WRAPPER\" {} --crate-name fixture src/lib.rs --crate-type lib \
+                 --emit=dep-info,metadata,link -C extra-filename=-1 --out-dir {}\n",
+                link.display(),
+                rustc.display(),
+                output.display(),
+            ),
+        );
+        let state = root.join("state");
+        let result = Command::new(env!("CARGO_BIN_EXE_cargo-dyndrv"))
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap())
+            .env("CARGO_DYNDRV_STATE", &state)
+            .env("CARGO_DYNDRV_BUILDER", &link)
+            .args(["hybrid-cargo", "--config"])
+            .arg(&config)
+            .arg("--")
+            .arg(&program)
+            .current_dir(&workspace)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!link.exists() && !link.is_symlink());
+        assert_eq!(result.status.success(), accepted, "{tamper}: {stderr}");
+        assert_eq!(stderr.contains("CARGO_DYNDRV_BUILDER"), !accepted);
+        // A failed wrapper must not have run the native compiler.
+        assert_eq!(output.join("libfixture-1.rlib").exists(), accepted);
+        let records: Vec<_> = fs::read_dir(state.join("spool"))
+            .into_iter()
+            .flatten()
+            .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(records.len(), usize::from(accepted), "{stderr}");
+        for record in records {
+            let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+            assert_eq!(record["builder"], env!("BUILD_WRAP"));
+        }
+    }
+}

@@ -151,7 +151,6 @@ dependencies = [
  "cargo-compiler-recipe",
  "cargo_metadata",
  "color-eyre",
- "compile-wrap",
  "data-encoding",
  "harmonia-protocol",
  "harmonia-store-aterm",
@@ -161,12 +160,12 @@ dependencies = [
  "harmonia-store-remote",
  "harmonia-utils-hash",
  "libc",
- "memchr",
  "nix-nar",
  "proc-macro2",
  "serde",
  "serde_json",
  "source-wrap",
+ "stock-compile",
  "syn 2.0.119",
  "tokio",
  "toml",
@@ -1167,6 +1166,21 @@ dependencies = [
 [[package]]
 name = "source-wrap"
 version = "0.1.0"
+
+[[package]]
+name = "stock-compile"
+version = "0.1.0"
+dependencies = [
+ "compile-wrap",
+ "data-encoding",
+ "eyre",
+ "libc",
+ "memchr",
+ "serde",
+ "serde_json",
+ "sha2",
+ "source-wrap",
+]
 
 [[package]]
 name = "subtle"

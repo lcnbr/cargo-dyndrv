@@ -18,6 +18,8 @@ use std::{
     process::Command,
 };
 
+pub(crate) use stock_compile::resolve_target_directory;
+
 pub const LOGICAL_ROOT: &str = "/build/source";
 
 pub(crate) const CARGO_CONFIG_NAMES: [&str; 2] = ["config", "config.toml"];
@@ -821,34 +823,6 @@ impl WorkspaceSource {
         }
         NativeFileSystem {}.open(path)
     }
-}
-
-// Canonicalize existing components, including symlink parents, while allowing a
-// not-yet-created target directory. Resolve .. after its preceding component.
-pub(crate) fn resolve_target_directory(path: &Path) -> eyre::Result<PathBuf> {
-    if !path.is_absolute() {
-        eyre::bail!("Cargo target directory must be absolute");
-    }
-    let mut resolved = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::RootDir => resolved.push(part),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                resolved.push(name);
-                match resolved.symlink_metadata() {
-                    Ok(_) => resolved = resolved.canonicalize()?,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Component::Prefix(_) => eyre::bail!("unsupported target path prefix"),
-        }
-    }
-    Ok(resolved)
 }
 
 #[cfg(test)]

@@ -3,8 +3,7 @@
 //! retains command construction, scheduling, build scripts and target ownership.
 mod launcher;
 mod nix;
-use self::nix::hybrid;
-use self::nix::{Backend, SnapshotMode};
+use self::nix::{Backend, SnapshotMode, builder, hybrid};
 use color_eyre::eyre;
 use color_eyre::eyre::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -352,8 +351,11 @@ pub(crate) fn dispatch(arguments: &[OsString]) -> Option<eyre::Result<()>> {
     ) {
         return Some(Session::execute(executable, &arguments[1..]));
     }
-    if arguments.get(1).is_some_and(|arg| arg == "stock-compile") {
-        return Some(Backend::build(&arguments[2..]));
+    if arguments
+        .get(1)
+        .is_some_and(|arg| arg == stock_compile::COMMAND)
+    {
+        return Some(stock_compile::run(&arguments[2..]));
     }
     if arguments
         .get(1)

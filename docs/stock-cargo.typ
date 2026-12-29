@@ -156,6 +156,55 @@ Run `tests/worker/test_hybrid.py --driver PATH` under the Nix development
 shell to qualify both producers against the system daemon. The test reports
 Cargo and hybrid timings. Add `--benchmark` to use a larger upstream crate.
 
+== Sandbox builder and cache keys
+
+Every compiler derivation names the executable that Nix runs, so that
+executable's store path is part of every cached compiler key. The packaged
+driver names `cargo-dyndrv-builder`, a separate package built only from
+`stock-compile/`, `source-wrap/` and `compile-wrap/`. Changing the launcher,
+hybrid wrapper, promotion, command-line interface or worker leaves the builder's
+store path, and every cached compiler output, unchanged.
+
+The driver selects the builder in this order:
+
++ `CARGO_DYNDRV_BUILDER` in the driver's environment, when it is not empty. The
+  value must be an absolute path to an executable in the Nix store. Links are
+  resolved to the builder's own store path. An unusable value is an error, even
+  for a hybrid command whose Cargo configuration requires native compilation. A
+  hybrid launcher resolves the value once and pins it for its session. If a
+  compiler wrapper cannot use the pinned builder, the build fails instead of
+  compiling natively.
++ The path compiled into the driver. The Nix package sets the same variable at
+  compile time, and the development shells export it for plain Cargo builds.
++ The driver itself, through `cargo-dyndrv stock-compile`. This applies when the
+  driver was compiled without a builder, and gives each driver its own keys.
+
+`CARGO_DYNDRV_BUILDER` configures the driver and is never a compiler input. The
+worker forwards a nonempty value from the caller in both modes, and it takes
+precedence over one in the bootstrap's `environment`. The worker resolves either
+value to the executable in the Nix store and rejects any other target before it
+starts Cargo. It provisions the resolved builder's closure in a private store. A
+development shell of this repository exports the variable, so a worker started
+there uses that shell's builder; unset it to use the bootstrap's. The packaged
+driver already references its default builder.
+
+Development shells also put the driver on `PATH`. The driver removes its own
+store path, and links to it, from the `PATH` that compilers receive, unless that
+store path also supplies the compiler or builder. A combined environment, such as
+a `buildEnv` directory with links to both the driver and other tools, has its own
+store path. It stays in `PATH`, so its contents still determine compiler keys.
+
+Code belongs in `stock-compile/` only when it runs inside the sandbox or defines
+the request, receipt or jobserver data exchanged with it. A change there, in its
+`Cargo.lock`, in the two wrapper crates or in the Rust toolchain and nixpkgs
+revision produces a new builder and recompiles every unit once. The crate is
+outside the Cargo workspace so that the driver's dependency updates do not reach
+it. Run its checks separately:
+
+```sh
+cargo test --manifest-path stock-compile/Cargo.toml -- --test-threads=1
+```
+
 == Backend configuration and worker ownership
 
 `backend.json` is a strict JSON object. Unknown fields are rejected. The current

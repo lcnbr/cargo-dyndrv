@@ -49,6 +49,13 @@ RUNTIME_NAMES = {
     "_",
 }
 RUNTIME_PREFIXES = ("CARGO_DYNDRV_", "NEXTEST_", "INSTA_")
+BUILDER = "CARGO_DYNDRV_BUILDER"
+
+
+def store_root(path):
+    """Return the store path that contains an absolute path, if any."""
+    root = re.match(r"/nix/store/[a-z0-9]{32}-[^/]+", str(path))
+    return root and root.group()
 
 
 def write_json(path, value):
@@ -484,6 +491,10 @@ class Worker:
         self.environment = self.spec["environment"].copy()
         # Runtime values are deliberately absent from the compiler policy.
         for name, value in os.environ.items():
+            if name == BUILDER and not value:
+                # The driver treats an empty selection as unset. It must not
+                # hide the bootstrap's builder.
+                continue
             if name not in self.workspace_names and (
                 name in self.runtime_names
                 or name.startswith((*self.runtime_prefixes, "CARGO_PROFILE_"))
@@ -740,6 +751,43 @@ class Worker:
         # prefixes otherwise classify caller values as runtime-only.
         return name in self.workspace_names or (
             name not in runtime_names and not name.startswith(self.runtime_prefixes)
+        )
+
+    def select_builder(self):
+        """Resolve a selected sandbox builder to its executable in the store.
+
+        A link outside the store does not name the closure that a private store
+        needs, and the compiler key must hold the builder's own store path.
+        """
+        selected = self.environment.get(BUILDER)
+        if not selected:
+            return
+        # Check the path as given. Resolving `missing/../builder` leniently would
+        # accept a path that cannot be executed.
+        if (
+            not os.path.isabs(selected)
+            or not os.path.isfile(selected)
+            or not os.access(selected, os.X_OK)
+            or store_root(resolved := os.path.realpath(selected, strict=True)) is None
+        ):
+            raise ValueError(
+                f"{BUILDER} must be an absolute path to an executable in the Nix "
+                f"store: {selected}"
+            )
+        self.environment[BUILDER] = resolved
+
+    def compiler_search_path(self, value):
+        """Drop the driver's directories, as the driver does for its compilers.
+
+        Otherwise every driver build would add its own store path to the inputs
+        of all compiler derivations.
+        """
+        driver = store_root(os.path.realpath(self.spec["driver"]))
+        return os.pathsep.join(
+            entry
+            for entry in value.split(os.pathsep)
+            if driver is None
+            or driver not in {store_root(entry), store_root(os.path.realpath(entry))}
         )
 
     @staticmethod
@@ -1336,6 +1384,8 @@ class Worker:
                     },
                 )
             return
+        if self.action not in {"clean", "audit"}:
+            self.select_builder()
         if self.mode == "hybrid":
             if self.action not in {
                 "build",
@@ -1526,14 +1576,22 @@ class Worker:
             with self.daemon.lease() as lease:
                 # A hard-killed parent must not unlock a live Cargo child.
                 self.lock_fds = (workspace_lock.fileno(), lease.fileno())
+
+                def store_inputs(value):
+                    return re.findall(r"/nix/store/[a-z0-9]{32}-[^/\s:;\"']+", value)
+
                 environment_inputs = {
-                    name: re.findall(r"/nix/store/[a-z0-9]{32}-[^/\s:;\"']+", value)
+                    name: store_inputs(value)
                     for name, value in self.environment.items()
                     if name not in self.private_names
                 }
                 runtime_inputs = sorted(
                     {path for paths in environment_inputs.values() for path in paths}
                 )
+                if "PATH" in environment_inputs:
+                    environment_inputs["PATH"] = store_inputs(
+                        self.compiler_search_path(self.environment["PATH"])
+                    )
                 extra_inputs = sorted(
                     {
                         path
