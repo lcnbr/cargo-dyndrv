@@ -29,6 +29,28 @@ uses stock Nix with content-addressed derivations. The packaged
 worker/store lifecycle and cache retention; applications supply their compiler
 environment, runtime policy and ordinary command arguments.
 
+### Use it in any Rust project
+
+`mkDevShell` provides a `cargo` that compiles through the worker's hybrid mode:
+
+```nix
+{
+  inputs.cargo-dyndrv.url = "github:lcnbr/cargo-dyndrv";
+  outputs = { cargo-dyndrv, ... }:
+    let pkgs = cargo-dyndrv.inputs.nixpkgs.legacyPackages.x86_64-linux;
+    in {
+      devShells.x86_64-linux.default = cargo-dyndrv.lib.mkDevShell { inherit pkgs; };
+    };
+}
+```
+
+Inside `nix develop`, run `cargo build`, `check`, `test`, `run`, `bench`, `clippy`
+and `nextest run` as usual; other commands reach the real Cargo unchanged. Set
+`CARGO_DYNDRV_AUTO_PROMOTE=1` (or `autoPromote = true`) to publish compiled units
+to the Nix store in the background, and `CARGO_DYNDRV_DISABLE=1` to bypass the
+worker. See [development shells](docs/worker.typ) for toolchains, native
+libraries, environment forwarding and output locations.
+
 The following sections describe the original unit-graph executor and earlier
 research graph variants, with their separate requirements and limitations.
 

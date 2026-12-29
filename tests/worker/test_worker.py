@@ -1,6 +1,7 @@
 """Private worker lifecycle regressions, without starting Nix or compiling."""
 
 import contextlib
+import itertools
 import json
 import os
 import select
@@ -23,7 +24,23 @@ import tomli_w
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY / "worker"))
+from sources import SourceLayout
+
 import worker
+
+TARGET = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_"
+# Cargo ignores the second variable when the first is set.
+PRECEDENCE = [
+    *(
+        pair
+        for flags in ("RUSTFLAGS", "RUSTDOCFLAGS")
+        for pair in itertools.combinations(
+            ("CARGO_ENCODED_" + flags, flags, TARGET + flags, "CARGO_BUILD_" + flags),
+            2,
+        )
+    ),
+    ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"),
+]
 
 
 class WorkerPolicyTests(unittest.TestCase):
@@ -47,6 +64,39 @@ class WorkerPolicyTests(unittest.TestCase):
             runner.arguments = ["build", *flags]
             with self.assertRaises(ValueError):
                 runner.hybrid_target()
+
+    def test_bench_is_a_hybrid_action(self):
+        runner = worker.Worker.__new__(worker.Worker)
+        runner.environment = {}
+        runner.mode, runner.action, runner.spec = "hybrid", "bench", {}
+        with mock.patch.object(worker.Worker, "hybrid", return_value=0) as hybrid:
+            runner.run()
+        hybrid.assert_called_once_with()
+
+    def test_programs_start_where_the_shim_was_called(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            for caller, expected in (
+                ({}, "/workspace"),
+                ({"CARGO_DYNDRV_CALLER_CWD": "/workspace/member"}, "/workspace/member"),
+            ):
+                runner = worker.Worker.__new__(worker.Worker)
+                runner.action = "run"
+                runner.workspace = Path("/workspace")
+                runner.logical = Path("/logical")
+                runner.spec = {"runtime_path": "/tools", "python": "/python"}
+                runner.environment = {"RUSTC": "rustc"}
+                with (
+                    mock.patch.dict(os.environ, caller, clear=True),
+                    mock.patch.object(
+                        subprocess, "check_output", return_value="host: a-b\n"
+                    ),
+                ):
+                    name = runner.runtime_runner(stage)
+                self.assertEqual(name, "CARGO_TARGET_A_B_RUNNER")
+                self.assertEqual(
+                    runner.environment["CARGO_DYNDRV_ORIGINAL_CWD"], expected
+                )
 
     def test_source_overlay_defaults_to_false_and_accepts_booleans(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -110,7 +160,7 @@ class WorkerPolicyTests(unittest.TestCase):
             (root / "environment.json").write_text(
                 json.dumps(
                     {
-                        "environment": {},
+                        "environment": {"APP_FIXED_FLAG": "fixed"},
                         "runtime_path": "/tool/bin",
                         "vendor_expression": "configured vendor expression",
                         "nix": "/nix/store/fixture-nix/bin/nix",
@@ -124,8 +174,10 @@ class WorkerPolicyTests(unittest.TestCase):
                         ],
                         "forward_environment_names": [
                             "APP_COMPILER_FLAG",
+                            "APP_FIXED_FLAG",
                             "APP_RUNTIME_WORKSPACE",
                         ],
+                        "fixed_environment_names": ["APP_FIXED_FLAG"],
                     }
                 )
             )
@@ -135,6 +187,7 @@ class WorkerPolicyTests(unittest.TestCase):
                 "PRIVATE_TOKEN": "runtime-only",
                 "APP_RUNTIME_VALUE": "runtime",
                 "APP_COMPILER_FLAG": "compiler",
+                "APP_FIXED_FLAG": "changed by a shell hook",
                 "INSTA_WORKSPACE_ROOT": "/caller/physical/workspace",
                 "NEXTEST_WORKSPACE_ROOT": "/caller/physical/workspace",
                 "APP_RUNTIME_WORKSPACE": "/caller/physical/workspace",
@@ -151,6 +204,7 @@ class WorkerPolicyTests(unittest.TestCase):
             self.assertEqual(runner.environment["PRIVATE_TOKEN"], "runtime-only")
             self.assertEqual(runner.environment["APP_RUNTIME_VALUE"], "runtime")
             self.assertEqual(runner.environment["APP_COMPILER_FLAG"], "compiler")
+            self.assertEqual(runner.environment["APP_FIXED_FLAG"], "fixed")
             self.assertNotIn("UNRELATED_VALUE", runner.environment)
             self.assertEqual(
                 runner.layout_names, {"INSTA_WORKSPACE_ROOT", "NEXTEST_WORKSPACE_ROOT"}
@@ -246,6 +300,194 @@ class WorkerPolicyTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, worker.BUILDER),
                 ):
                     select(value)[1].select_builder()
+
+    def test_fixed_names_cannot_be_reserved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in (
+                "HOME",
+                "RUSTDOC",
+                "CARGO_DYNDRV_MODE",
+                "APP_RUNTIME",
+                "APP_PREFIX_VALUE",
+                "APP_PRIVATE",
+                "APP_WORKSPACE",
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+                "CARGO_TARGET_WASM32_WASIP1_RUNNER",
+                *worker.WORKER_NAMES,
+            ):
+                with self.subTest(name=name):
+                    (root / "environment.json").write_text(
+                        json.dumps(
+                            {
+                                "environment": {name: "fixed"},
+                                "runtime_environment_names": ["APP_RUNTIME"],
+                                "runtime_environment_prefixes": ["APP_PREFIX_"],
+                                "private_environment_names": ["APP_PRIVATE"],
+                                "workspace_environment_names": ["APP_WORKSPACE"],
+                                "forward_environment_names": [name],
+                                "fixed_environment_names": ["APP_FIXED", name],
+                            }
+                        )
+                    )
+                    for mode in ("hybrid", "nix"):
+                        with (
+                            mock.patch.object(worker, "Daemon") as daemon,
+                            mock.patch.object(worker, "private_directory") as directory,
+                            self.assertRaisesRegex(
+                                ValueError,
+                                f"Fixed environment names cannot be .*: {name}$",
+                            ),
+                        ):
+                            worker.Worker(root, root, "check", ["check"], mode=mode)
+                        daemon.assert_not_called()
+                        directory.assert_not_called()
+
+    def test_configuration_reaches_the_command_that_compiles(self):
+        path = "/logical/vendor.toml"
+        option = ["--config", path]
+        for before, after in (
+            ([], ["build", "--", "x"]),
+            ([], ["-q", "run", "--", "clippy"]),
+            ([], ["--color", "clippy", "check"]),
+            ([], []),
+            (["clippy"], ["--config", "a=1", "--", "-Dwarnings"]),
+            (["clippy"], ["--", "-Dwarnings"]),
+            (["-v", "--config", "clippy", "-Zx", "clippy"], ["--fix"]),
+            (["--color=never", "-Z", "x", "-C", ".", "clippy"], []),
+            (["nextest", "run"], ["-p", "x"]),
+            (["nextest", "list"], []),
+            (["-q", "nextest", "run"], ["x"]),
+        ):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(
+                    worker.with_configuration([*before, *after], Path(path)),
+                    [*before, *option, *after],
+                )
+
+    @unittest.skipUnless(
+        all(map(shutil.which, ("cargo", "rustc", "cargo-clippy"))), "no Clippy"
+    )
+    def test_clippy_resolves_vendored_dependencies_offline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            package = '[package]\nname = "{}"\nversion = "1.0.0"\nedition = "2021"\n'
+            checksum = "0" * 64
+            for name, content in {
+                "ws/Cargo.toml": package.format("app") + '[dependencies]\ndep = "1"\n',
+                "ws/Cargo.lock": 'version = 4\n[[package]]\nname = "app"\n'
+                'version = "1.0.0"\ndependencies = ["dep"]\n'
+                '[[package]]\nname = "dep"\nversion = "1.0.0"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{checksum}"\n',
+                "ws/src/lib.rs": "pub fn app() { dep::dep() }\n",
+                "vendor/dep/Cargo.toml": package.format("dep"),
+                "vendor/dep/src/lib.rs": "pub fn dep() {}\n",
+                "vendor/dep/.cargo-checksum.json": json.dumps(
+                    {"files": {}, "package": checksum}
+                ),
+                "vendor.toml": '[source.crates-io]\nreplace-with = "vendored"\n'
+                f'[source.vendored]\ndirectory = "{root}/vendor"\n',
+                "home/.keep": "",
+            }.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(content)
+
+            def cargo(*arguments):
+                return subprocess.run(
+                    ["cargo", *arguments],
+                    cwd=root / "ws",
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "HOME": str(root / "home"),
+                        "CARGO_HOME": str(root / "home"),
+                        "CARGO_NET_OFFLINE": "true",
+                        "CARGO_TARGET_DIR": str(root / "target"),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            command = ["clippy", "--locked", "--", "-Dwarnings"]
+            result = cargo(*worker.with_configuration(command, root / "vendor.toml"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Checking dep", result.stderr)
+            # Cargo does not hand its own options to an external command.
+            result = cargo("--config", str(root / "vendor.toml"), *command)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+
+    def test_precedence_of_cargo_variables(self):
+        for stronger, weaker in PRECEDENCE:
+            with self.subTest(stronger=stronger, weaker=weaker):
+                self.assertTrue(worker.displaces(stronger, weaker))
+                self.assertFalse(worker.displaces(weaker, stronger))
+                self.assertFalse(worker.displaces(weaker, weaker))
+        for first, second in (
+            ("RUSTFLAGS", "CARGO_BUILD_RUSTDOCFLAGS"),
+            ("RUSTDOCFLAGS", "RUSTFLAGS"),
+            ("CARGO_TARGET_A_RUSTFLAGS", "CARGO_TARGET_B_RUSTFLAGS"),
+            ("CARGO_TARGET_A_LINKER", "CARGO_BUILD_RUSTFLAGS"),
+            ("CARGO_INCREMENTAL", "RUSTFLAGS"),
+        ):
+            self.assertFalse(worker.displaces(first, second))
+            self.assertFalse(worker.displaces(second, first))
+
+    def test_staging_environment_keeps_fixed_values(self):
+        fixed = {
+            "CARGO_BUILD_RUSTFLAGS": "-Cfixed",
+            "CARGO_TARGET_A_RUSTDOCFLAGS": "-Cfixed",
+            "CARGO_BUILD_INCREMENTAL": "false",
+        }
+        aliases = dict.fromkeys(
+            (
+                "CARGO_ENCODED_RUSTFLAGS",
+                "RUSTFLAGS",
+                "CARGO_TARGET_A_RUSTFLAGS",
+                "CARGO_ENCODED_RUSTDOCFLAGS",
+                "RUSTDOCFLAGS",
+                "CARGO_INCREMENTAL",
+            ),
+            "caller",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            caller = {
+                "CARGO_DYNDRV_STATE": str(root / "state"),
+                "CARGO_DYNDRV_STORE": "private",
+                "APP_UNSET": "caller",
+                "UNRELATED": "caller",
+                **dict.fromkeys(fixed, "caller"),
+                **aliases,
+            }
+            for names in ([], [*fixed, "APP_UNSET"]):
+                worker.write_json(
+                    root / "environment.json",
+                    {
+                        "environment": fixed,
+                        "runtime_path": "/tools",
+                        "cargo": "/tools/cargo",
+                        "fixed_environment_names": names,
+                    },
+                )
+                with (
+                    self.subTest(names=names),
+                    mock.patch.dict(os.environ, caller, clear=True),
+                    mock.patch.object(worker, "Daemon"),
+                    mock.patch.object(worker, "private_directory"),
+                    mock.patch.object(
+                        subprocess, "check_output", return_value="{}"
+                    ) as execute,
+                ):
+                    runner = worker.Worker(root, root, "check", ["check"], mode="nix")
+                    runner.original_metadata()
+                    environment = execute.call_args.kwargs["env"]
+                    self.assertEqual(environment, runner.staging_environment())
+                    self.assertEqual(environment, environment | fixed)
+                    self.assertEqual(environment["PATH"], "/tools")
+                    self.assertEqual(environment["UNRELATED"], "caller")
+                    for name in (*aliases, "APP_UNSET"):
+                        self.assertEqual(name in environment, not names, name)
 
     def test_phase_timings_include_failed_work_and_preserve_execution_seconds(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -615,6 +857,7 @@ class WorkerRetentionTests(unittest.TestCase):
             mock.patch.object(worker.Worker, "run_namespace")
         )
         self.namespace.side_effect = self.execute
+        self.search_path = os.environ["PATH"]
         self.enterContext(
             mock.patch.dict(
                 os.environ, {"CARGO_HOME": str(self.directory / "home")}, clear=True
@@ -680,7 +923,7 @@ class WorkerRetentionTests(unittest.TestCase):
         else:
             self.assertEqual(command[0], "post-hook")
 
-    def run_worker(self, action="check"):
+    def run_worker(self, action="check", arguments=None):
         runner = self.runner = worker.Worker.__new__(worker.Worker)
         runner.mode = "nix"
         runner.bootstrap = self.bootstrap
@@ -689,7 +932,9 @@ class WorkerRetentionTests(unittest.TestCase):
         runner.daemon = self.daemon
         runner.logical = Path("/logical")
         runner.action = action
-        runner.arguments = [action] if action not in {"clean", "audit"} else []
+        if arguments is None:
+            arguments = [action] if action not in {"clean", "audit"} else []
+        runner.arguments = arguments
         runner.spec = {
             "environment": {},
             "runtime_path": "/tools",
@@ -703,7 +948,7 @@ class WorkerRetentionTests(unittest.TestCase):
         runner.environment = dict(self.extra_runtime)
         runner.workspace_names = runner.layout_names = runner.runtime_names = (
             runner.private_names
-        ) = set()
+        ) = runner.fixed_names = set()
         runner.runtime_prefixes = self.runtime_prefixes
         runner.source_overlay = False
         runner.artifact_delivery = "copy"
@@ -798,6 +1043,221 @@ class WorkerRetentionTests(unittest.TestCase):
         self.assertEqual(self.sources.return_value.prepare.call_count, 2)
         self.assertEqual(self.daemon.provision.call_count, 2)
 
+    def session_environment(self, mode, spec, caller):
+        """The environment a real worker starts the driver with."""
+        worker.write_json(
+            self.bootstrap / "environment.json",
+            {
+                "runtime_path": "/tools",
+                "cargo": "/tools/cargo",
+                "driver": "/tools/driver",
+                "rustdoc": "/tools/rustdoc",
+                "nix": "/tools/nix",
+                "inputs": [],
+                **spec,
+            },
+        )
+        environments = []
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "CARGO_DYNDRV_STATE": str(self.state),
+                    "CARGO_DYNDRV_STORE": "private",
+                    **caller,
+                },
+            ),
+            mock.patch.object(worker, "Daemon", return_value=self.daemon),
+            mock.patch.object(worker, "private_directory"),
+            mock.patch.object(worker.Worker, "hybrid_vendor", return_value=[]),
+            mock.patch.object(worker, "run") as run,
+        ):
+            runner = worker.Worker(
+                self.bootstrap, self.workspace, "check", ["check"], mode=mode
+            )
+            self.during_driver = lambda: environments.append(runner.environment.copy())
+            runner.run()
+            if mode == "hybrid":
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0][1], "hybrid-cargo")
+                environments.append(run.call_args.kwargs["env"])
+        (environment,) = environments
+        return environment
+
+    def test_callers_cannot_replace_fixed_values_in_either_mode(self):
+        fixed = {
+            "RUSTFLAGS": "-Cfixed",
+            "CARGO_PROFILE_DEV_DEBUG": "1",
+            "CARGO_INCREMENTAL": "0",
+            "RUSTC_BOOTSTRAP": "0",
+            "VIRTUAL_ENV": "/fixed/python",
+            "APP_FIXED": "fixed",
+        }
+        caller = dict.fromkeys(fixed, "caller") | {
+            "CARGO_PROFILE_DEV_OPT_LEVEL": "caller",
+            "RUSTDOCFLAGS": "caller",
+            "APP_FORWARDED": "caller",
+        }
+        spec = {
+            "environment": fixed | {"APP_FORWARDED": "default"},
+            "forward_environment_names": ["APP_FORWARDED", *fixed],
+        }
+        for mode in ("hybrid", "nix"):
+            with self.subTest(mode=mode):
+                environment = self.session_environment(
+                    mode, spec | {"fixed_environment_names": list(fixed)}, caller
+                )
+                self.assertEqual(environment, environment | fixed)
+                # Names that are not fixed are still the caller's to choose.
+                for name in caller.keys() - fixed.keys():
+                    self.assertEqual(environment[name], "caller", name)
+                environment = self.session_environment(mode, spec, caller)
+                self.assertEqual(environment, environment | caller)
+
+    def test_cargo_aliases_cannot_displace_fixed_values(self):
+        for alias, name in PRECEDENCE:
+            for mode in ("hybrid", "nix"):
+                with self.subTest(alias=alias, name=name, mode=mode):
+                    # Even a name the caller may otherwise forward.
+                    spec = {
+                        "environment": {name: "fixed"},
+                        "forward_environment_names": [alias, name],
+                    }
+                    caller = {alias: "caller"}
+                    environment = self.session_environment(mode, spec, caller)
+                    self.assertEqual(environment[alias], "caller")
+                    environment = self.session_environment(
+                        mode, spec | {"fixed_environment_names": [name]}, caller
+                    )
+                    self.assertEqual(environment[name], "fixed")
+                    self.assertNotIn(alias, environment)
+
+    def test_relative_cargo_home_is_the_callers(self):
+        configuration = self.directory / "cargo-home/config.toml"
+        configuration.parent.mkdir()
+        configuration.write_text('build.rustflags = ["--cfg", "home"]\n')
+        self.sources.return_value.configuration.side_effect = lambda _, content, __: (
+            content
+        )
+        elsewhere = self.directory / "elsewhere/below"
+        elsewhere.mkdir(parents=True)
+        spec = {"environment": {}}
+        for cwd, caller in (
+            (self.workspace, {"CARGO_HOME": "../cargo-home"}),
+            (
+                elsewhere,
+                {
+                    "CARGO_HOME": "../cargo-home",
+                    "CARGO_DYNDRV_CALLER_CWD": str(self.workspace),
+                },
+            ),
+        ):
+            with self.subTest(cwd=cwd), contextlib.chdir(cwd):
+                home = self.session_environment("hybrid", spec, caller)["CARGO_HOME"]
+                self.assertTrue(os.path.isabs(home), home)
+                self.assertEqual(Path(home).resolve(), configuration.parent.resolve())
+                self.session_environment("nix", spec, caller)
+                options = self.sources.call_args.kwargs
+                self.assertIn(
+                    configuration.resolve(),
+                    [path.resolve() for path in options["configurations"]],
+                )
+                self.assertTrue(os.path.isabs(options["env"]["CARGO_HOME"]))
+                (merged,) = self.state.glob("workspaces/*/*/stage/cargo-home")
+                self.assertEqual(
+                    tomllib.loads((merged / "config.toml").read_text())["build"],
+                    {"rustflags": ["--cfg", "home"]},
+                )
+
+    def test_cargo_home_in_the_workspace_is_named_by_its_mount(self):
+        # Cargo would otherwise read the same configuration by both names.
+        with contextlib.chdir(self.workspace):
+            for home in (".cargo", str(self.workspace / ".cargo")):
+                environment = self.session_environment(
+                    "hybrid", {"environment": {}}, {"CARGO_HOME": home}
+                )
+                self.assertRegex(
+                    environment["CARGO_HOME"], r"^/tmp/cargo-dyndrv-\d+/ws/\.cargo$"
+                )
+            # Cargo ignores an empty value.
+            environment = self.session_environment(
+                "hybrid", {"environment": {}}, {"CARGO_HOME": ""}
+            )
+            self.assertNotIn("CARGO_HOME", environment)
+
+    @unittest.skipUnless(
+        all(map(shutil.which, ("cargo", "rustc", "git"))), "no Cargo or Git"
+    )
+    def test_nix_mode_reads_a_cargo_home_in_the_workspace_once(self):
+        self.sources.side_effect = SourceLayout
+        metadata = {"workspace_root": str(self.workspace), "packages": []}
+        self.metadata.side_effect = lambda **_: metadata
+        flags = ["-C", "metadata=example"]
+        content = tomli_w.dumps({"build": {"rustflags": flags}})
+        for name, text in {
+            "Cargo.toml": '[package]\nname = "app"\nversion = "1.0.0"\n'
+            'edition = "2021"\n',
+            "Cargo.lock": 'version = 4\n[[package]]\nname = "app"\nversion = "1.0.0"\n',
+            "src/lib.rs": "",
+        }.items():
+            (self.workspace / name).parent.mkdir(exist_ok=True)
+            (self.workspace / name).write_text(text)
+        environment = {"PATH": self.search_path, "HOME": str(self.directory)}
+        subprocess.run(
+            ["git", "init", "-q", str(self.workspace)], env=environment, check=True
+        )
+        home = self.workspace / ".cargo"
+        home.mkdir()
+        alias = self.directory / "alias"
+        alias.symlink_to(home)
+        for value, name, ignored in (
+            (".cargo", "config.toml", False),
+            (str(home), "config.toml", False),
+            (str(alias), "config.toml", False),
+            (".cargo", "config", False),
+            # Git does not list it, so the workspace is staged without it.
+            (".cargo", "config.toml", True),
+        ):
+            with (
+                self.subTest(home=value, name=name, ignored=ignored),
+                contextlib.chdir(self.workspace),
+            ):
+                for path in home.iterdir():
+                    path.unlink()
+                (home / name).write_text(content)
+                (self.workspace / ".gitignore").write_text(
+                    ".cargo\n" if ignored else ""
+                )
+                self.session_environment(
+                    "nix",
+                    {"environment": {}, "runtime_path": self.search_path},
+                    {"CARGO_HOME": value},
+                )
+                (stage,) = self.state.glob("workspaces/*/*/stage")
+                self.assertEqual(
+                    (stage / "workspace/.cargo" / name).exists(), not ignored
+                )
+                private = tomllib.loads((stage / "cargo-home/config.toml").read_text())
+                self.assertEqual(
+                    private, {"build": {"rustflags": flags}} if ignored else {}
+                )
+                result = subprocess.run(
+                    ["cargo", "check", "--offline", "-v"],
+                    cwd=stage / "workspace",
+                    env=environment
+                    | {
+                        "CARGO_HOME": str(stage / "cargo-home"),
+                        "CARGO_TARGET_DIR": tempfile.mkdtemp(dir=self.directory),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stderr.count("metadata=example"), 1, result.stderr
+                )
+
     def test_real_invocations_collect_incrementally_but_hooks_require_full_audit(self):
         self.run_worker()
         # Completed negative compilers have no successful final result to scan.
@@ -836,6 +1296,33 @@ class WorkerRetentionTests(unittest.TestCase):
                 self.assertNotEqual(self.report["status"], 0)
                 with self.assertRaisesRegex(ValueError, "interrupted"):
                     self.run_worker("audit")
+
+    def test_clean_rejects_arguments_without_deleting_anything(self):
+        self.run_worker()
+        target = self.policy / "stage/target"
+        for arguments, message in (
+            (["--target-dir", "elsewhere"], "does not support --target-dir"),
+            (["--target-dir=elsewhere"], "does not support --target-dir"),
+            (["--target-dir"], "does not support --target-dir"),
+            (["clean", "--target-dir", "x"], "does not support --target-dir"),
+            (["--manifest-path", "x", "--target-dir"], "does not support --target-dir"),
+            (["-p", "member"], "does not support '-p'"),
+            (["--"], "does not support '--'"),
+            (["--manifest-path"], "--manifest-path needs a value"),
+        ):
+            with (
+                self.subTest(arguments=arguments),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                self.run_worker("clean", arguments)
+            self.assertTrue(target.is_dir())
+            self.assertTrue(self.checkpoint.exists())
+        for arguments in (["clean"], ["--manifest-path", "x"], ["--manifest-path=x"]):
+            with self.subTest(arguments=arguments):
+                self.run_worker()
+                self.run_worker("clean", arguments)
+                self.assertFalse(target.exists())
+                self.assertFalse(self.checkpoint.exists())
 
     def test_missing_checkpoint_replaced_directories_and_root_changes_reconcile(self):
         for name in (

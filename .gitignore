@@ -4,3 +4,4 @@ result-*
 .direnv
 /target
 /stock-compile/target
+__pycache__/

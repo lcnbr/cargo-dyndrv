@@ -150,6 +150,9 @@
         {
           cargo-dyndrv-worker = final.callPackage ./nix/worker.nix { };
           cargo-dyndrv-builder = final.callPackage ./nix/builder.nix { };
+          cargo-dyndrv-shim = final.cargo-dyndrv-worker.cargoShim;
+          mkDyndrvBootstrap = final.callPackage ./nix/mk-bootstrap.nix { };
+          mkDyndrvDevShell = final.callPackage ./nix/mk-dev-shell.nix { };
           cargo-dyndrv = final.rustPlatform.buildRustPackage baseArgs;
           cargo-dyndrv-dyn = final.buildDynamicCrate (
             baseArgs
@@ -162,11 +165,23 @@
           buildDynamicCrate = final.callPackage ./nix/build-crate.nix { };
         };
 
+      # The overlay's helpers for callers that prefer passing their own `pkgs`.
+      lib =
+        let
+          helper =
+            name: { pkgs, ... }@args: (pkgs.extend self.overlays.default).${name} (removeAttrs args [ "pkgs" ]);
+        in
+        {
+          mkBootstrap = helper "mkDyndrvBootstrap";
+          mkDevShell = helper "mkDyndrvDevShell";
+        };
+
       packages = forAllSystems (pkgs: {
         inherit (pkgs)
           cargo-dyndrv
           cargo-dyndrv-builder
           cargo-dyndrv-worker
+          cargo-dyndrv-shim
           cargo-dyndrv-dyn
           writeExtern
           buildDynamicCrate
@@ -175,6 +190,10 @@
         default = pkgs.cargo-dyndrv;
         cargo-dyndrv-dyn-cross = pkgs.pkgsCross.aarch64-multiplatform.cargo-dyndrv-dyn;
       });
+
+      checks = forAllSystems (
+        pkgs: lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (pkgs.callPackages ./nix/checks.nix { })
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
     };

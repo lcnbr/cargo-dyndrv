@@ -23,6 +23,9 @@ cargo-dyndrv-worker --bootstrap /absolute/bootstrap \
   --workspace /absolute/checkout --action clean --
 ```
 
+Most projects need neither this command line nor a hand-written bootstrap: see
+#link(<dev-shell>)[Development shells and the cargo shim].
+
 The bootstrap directory provides `environment.json` and `tools/bin`.
 The tools include Bash, flock, Cargo source-inventory tools (Git/JJ), Nix and
 the application's native build tools. Its registered Nix references must retain
@@ -77,6 +80,17 @@ The environment specification contains:
   policy. Supply credentials at runtime, never in this JSON or a derivation.
 - `forward_environment_names`: additional application-specific compiler inputs.
   Standard Cargo profile, Rust compiler and build-job controls are already handled.
+- `fixed_environment_names`: optional forwarded names whose value always comes from
+  `environment`, not from the caller, in both modes. This also applies to Cargo's
+  standard controls, such as `RUSTFLAGS`, `CARGO_PROFILE_*` or `CARGO_INCREMENTAL`.
+  Fixing a name also ignores a caller's variables that Cargo would prefer to it:
+  `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` and
+  `CARGO_BUILD_RUSTFLAGS` in that order, the same four for `RUSTDOCFLAGS`, and
+  `CARGO_INCREMENTAL` before `CARGO_BUILD_INCREMENTAL`.
+  Specifications that fix a runtime, private or workspace name, or one the worker
+  sets itself (`CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`,
+  `NIX_BUILD_TOP`, `NIX_ENFORCE_PURITY` and every `CARGO_TARGET_<TRIPLE>_RUNNER`),
+  are rejected before staging or Nix access.
 - `workspace_environment_names`: variables rebound to the staged workspace for
   Cargo, compiler requests, runtime tools and exported launchers; defaults are
   `NEXTEST_WORKSPACE_ROOT` and `INSTA_WORKSPACE_ROOT`. These are stable logical
@@ -100,10 +114,152 @@ tools, worker code and export hooks. Updating a session tool need not invalidate
 matching immutable compiler outputs. Complete effective compiler inputs, including
 incremental state, still determine reuse; no end-to-end speedup is promised.
 
+== Development shells and the cargo shim <dev-shell>
+
+`mkDyndrvDevShell` returns an ordinary `mkShell` whose `cargo` compiles through a
+hybrid-mode worker. A complete `flake.nix`:
+
+```nix
+{
+  inputs.cargo-dyndrv.url = "github:lcnbr/cargo-dyndrv";
+  outputs = { cargo-dyndrv, ... }:
+    let pkgs = cargo-dyndrv.inputs.nixpkgs.legacyPackages.x86_64-linux;
+    in {
+      devShells.x86_64-linux.default = cargo-dyndrv.lib.mkDevShell {
+        inherit pkgs;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.openssl ];
+        autoPromote = true;
+      };
+    };
+}
+```
+
+With `overlays.default` applied, the same functions are `pkgs.mkDyndrvDevShell`
+and `pkgs.mkDyndrvBootstrap`, without the `pkgs` argument. The host needs the
+`ca-derivations` feature and unprivileged user namespaces, like every worker.
+
+=== Bootstrap arguments
+
+`lib.mkBootstrap` / `mkDyndrvBootstrap` builds the directory `--bootstrap` expects.
+All arguments are optional. These define the compiler environment and closure:
+
+- `toolchain`: one derivation with `bin/{cargo,rustc,rustdoc}`, such as
+  `fenix.stable.withComponents [ ... ]`, or a list to join. Defaults to Nixpkgs'
+  Cargo, rustc, Clippy and rustfmt.
+- `nativeBuildInputs`, `buildInputs`: as in a Nix build. Their setup hooks run, and
+  the resulting `PATH`, `NIX_*`, `PKG_CONFIG*`, `CMAKE_*`, `BINDGEN_*` and
+  `LIBCLANG_PATH` values are recorded.
+- `rustFlags`, `cc`, `cxx`, `extraCompilerEnv`: further fixed compiler settings. An
+  empty `rustFlags` leaves `RUSTFLAGS` unset, so Cargo's configuration applies.
+  Select another linker through `rustFlags`. Names in `extraCompilerEnv` are
+  forwarded to sessions automatically; the caller's value replaces the fixed one
+  only for names also listed in `forwardEnvironmentNames`. All others become
+  `fixed_environment_names`, with the restrictions above. A caller's `RUSTFLAGS`
+  replaces `rustFlags`, but not `extraCompilerEnv.RUSTFLAGS`.
+
+The remaining arguments describe the session. Changing them, the worker, Git, JJ
+or Nextest leaves `compiler-environment.json` and `compiler-closure` unchanged:
+
+- `runtimeInputs`: more programs for `tools/bin`. `nextest` replaces the packaged
+  Nextest; `null` disables routing it.
+- `vendorExpression`: defaults to Nixpkgs' `importCargoLock`. Git dependencies are
+  fetched by the commit in the lockfile; `cargoLockOutputHashes` may pin their
+  contents (`{ "name-version" = "sha256-..."; }`). Supply an expression for
+  alternate registries, or for Crane, and set `vendorLockfileOnly = false` unless
+  it meets the `vendor_lockfile_only` contract above.
+- `runtimeEnvironmentNames`, `runtimeEnvironmentPrefixes`,
+  `privateEnvironmentNames`, `forwardEnvironmentNames`,
+  `workspaceEnvironmentNames`, `actionExecutables`, `postCommands`,
+  `artifactDelivery`, `sourceOverlay`: the specification fields of the same
+  names, added to small defaults such as `RUST_LOG` and `CARGO_TERM_*`.
+  `extraSpec` is merged last. Sessions do not inherit other variables: list what
+  `cargo run` and tests need in `runtimeEnvironmentNames`, and what build scripts
+  or `env!` read in `forwardEnvironmentNames`.
+
+`mkDyndrvDevShell` accepts all of these plus every `mkShell` argument, a prebuilt
+`bootstrap`, `mode` (default `"hybrid"`) and `autoPromote` (default `false`).
+`CARGO_DYNDRV_MODE` and `CARGO_DYNDRV_AUTO_PROMOTE` values already present in the
+caller's environment take precedence over the last two.
+
+=== Command routing
+
+The shell puts the `cargo-dyndrv-shim` package's `bin/cargo` first on `PATH`.
+Installing `cargo-dyndrv-worker` alone provides only `cargo-dyndrv-shim` and its
+alias `cargo-dyndrv-run`, never a `cargo`. The shell puts it first again after the
+caller's `shellHook`, which may itself add another toolchain.
+
+- `build`, `check`, `test`, `run`, `bench`, `clippy`, their built-in aliases, and
+  `nextest run`/`list` go to the worker. With Cargo options before `nextest` that
+  Nextest would reject after it, such as `cargo -q nextest run` or `-vv`, the real
+  Cargo runs instead.
+- `cargo dyndrv-promote`, `cargo dyndrv-clean` and `cargo dyndrv-audit` run the
+  worker actions. Audit always addresses the `nix` mode target, because hybrid
+  sessions have no audited ownership.
+- Everything else, including `metadata`, `fmt`, `doc`, plain `clean`, `--help`,
+  `+toolchain` selections, unknown commands and directories outside a workspace,
+  is executed by the real Cargo with unchanged arguments. So are options in a
+  place where Cargo or Nextest rejects them, such as `cargo --manifest-path x build`,
+  `cargo build -C x` or `cargo nextest --locked run`, and `cargo --config x clippy`
+  or `cargo --config x nextest run`, whose option Cargo does not pass on to the
+  external command. Give `--config` after the command instead.
+- A session reads the `.cargo/config.toml` of the workspace root and of Cargo's home.
+  If Cargo would also read one in a member directory or above the workspace, or not
+  read the root's because the command was started elsewhere, compile commands run in
+  the real Cargo instead. In `nix` mode the worker includes files above the workspace.
+
+Sessions start in the workspace root, so the shim names the current member's
+manifest to keep Cargo's package selection, and `cargo run` starts the program in
+the caller's directory. As with Cargo, the first positional argument of `cargo run`
+begins the program's arguments even without `--`; options of `run` that the shim does
+not know are left to the real Cargo. A missing `Cargo.lock` is generated by the real Cargo.
+After editing dependencies by hand, run `cargo update --workspace` first: the
+session is offline and sees only packages vendored from the lockfile.
+
+With a build directory outside the target (`CARGO_BUILD_BUILD_DIR` or
+`build.build-dir` ending in `/{workspace-path-hash}`), the shim passes
+`--target-dir`, so binaries appear in their usual place. It selects the directory as
+Cargo does: `CARGO_TARGET_DIR`, then `build.target-dir` from the last `--config`,
+`CARGO_BUILD_TARGET_DIR` or a configuration file, then `target` in the workspace.
+`cargo dyndrv-clean` then deletes that target directory too; give it the same
+`--config`, in front of the command, as the build. If the configuration uses `include`
+or cannot be parsed, only Cargo can tell the directory: compile commands run in the
+real Cargo, and `cargo dyndrv-clean` fails unless given `--target-dir`.
+
+Because cleaning deletes it, the shim refuses such a target that is, or lies behind,
+a symbolic link; name the real directory in `CARGO_TARGET_DIR` instead. Without such
+a template, hybrid outputs stay in the worker's state directory and are not visible
+under `target/`. In `nix` mode `cargo dyndrv-clean` deletes only the worker's own
+target for the workspace and rejects `--target-dir`.
+
+Real Cargo is used directly inside worker sessions and whenever
+`CARGO_DYNDRV_BOOTSTRAP` names no bootstrap. `CARGO_DYNDRV_DISABLE=1` or
+`CARGO_DYNDRV_SHIM=0` select it explicitly. Set the latter for editors: JSON messages from
+a session contain logical paths, which rust-analyzer cannot open (for example
+`"rust-analyzer.cargo.extraEnv": { "CARGO_DYNDRV_SHIM": "0" }`).
+`CARGO_DYNDRV_REAL_CARGO` names the Cargo to delegate to.
+
+=== Background promotion
+
+Hybrid builds compile natively and queue eligible units; promotion builds them in
+Nix so that other targets and worktrees can reuse them. With
+`CARGO_DYNDRV_AUTO_PROMOTE=1`, a routed hybrid command that exits successfully
+starts a detached promoter and returns immediately. Nothing is started after a
+failure or in `nix` mode, and a promoter that cannot start only prints a warning.
+
+One promoter runs per state directory, guarded by `auto-promote.lock`. Commands
+finishing meanwhile leave `auto-promote.pending`, for which the running promoter
+makes another pass, at most three in total. A request still pending then is
+served by the next command's promoter. A pass waits up to ten minutes for a
+promotion started by hand (`promote.lock`) and is repeated, within the same limit,
+if it leaves queued units behind. Output is appended to
+`auto-promote.log` in the state directory, which restarts after 1 MiB.
+
 == State and source contract
 
 `CARGO_DYNDRV_STATE` selects the private state directory, defaulting to
-`${XDG_STATE_HOME:-$HOME/.local/state}/cargo-dyndrv`. State directories must be
+`/common/build-cache/$USER/cargo-dyndrv` when that user directory is usable and
+otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/cargo-dyndrv`. State directories must be
 owned, mode `0700`, and outside the selected source roots. Workspaces and build
 policies have separate targets and locks; immutable compiler outputs can be shared.
 Failed compiles retain completed dependency outputs and incremental backing.
@@ -314,7 +470,14 @@ python3 tests/worker/test_artifact_links.py --bootstrap /absolute/rlib-link-boot
 python3 tests/worker/test_native_freshness.py --bootstrap /absolute/bootstrap
 ```
 
-They cover source relocation, runtime identity and credentials, fresh test
+`test_dev_shell.py` needs no bootstrap. It creates a crate with a registry
+dependency in a new `--directory` (default `/tmp/cd-shim-e2e`), enters its
+`mkDevShell`, and checks delegation, compilation, background promotion and reuse
+from the store. It needs network access to crates.io and removes its directory.
+Its private `CARGO_HOME` configures a shared `build.target-dir`, which must survive
+the test and its cleanup.
+
+The other suites cover source relocation, runtime identity and credentials, fresh test
 execution, concurrent clients, compiler failure/GC, SIGKILL recovery, source and
 session-tool invalidation, macro assets and incremental reuse/corruption. The
 system suite additionally needs the configured shared daemon and a second normal

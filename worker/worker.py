@@ -50,6 +50,65 @@ RUNTIME_NAMES = {
 }
 RUNTIME_PREFIXES = ("CARGO_DYNDRV_", "NEXTEST_", "INSTA_")
 BUILDER = "CARGO_DYNDRV_BUILDER"
+# Values the worker itself chooses for a session.
+WORKER_NAMES = {
+    "CARGO_BUILD_BUILD_DIR",
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "NIX_BUILD_TOP",
+    "NIX_ENFORCE_PURITY",
+}
+# Names for one setting, strongest first: Cargo uses only the first that is set.
+CARGO_PRECEDENCE = tuple(
+    tuple(re.compile(name) for name in names)
+    for names in (
+        (
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTFLAGS",
+            "CARGO_TARGET_.+_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+        ),
+        (
+            "CARGO_ENCODED_RUSTDOCFLAGS",
+            "RUSTDOCFLAGS",
+            "CARGO_TARGET_.+_RUSTDOCFLAGS",
+            "CARGO_BUILD_RUSTDOCFLAGS",
+        ),
+        ("CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"),
+    )
+)
+# Cargo runs these as separate programs and does not pass on options in front of
+# them. The value counts the words that must precede their own options.
+EXTERNAL_COMMANDS = {"clippy": 1, "nextest": 2}
+# The worker starts programs through its own runner, whatever the host triple.
+WORKER_RUNNER = re.compile(r"CARGO_TARGET_.+_RUNNER")
+
+
+def displaces(alias, name):
+    """Whether Cargo ignores the variable `name` when `alias` is set."""
+    for names in CARGO_PRECEDENCE:
+        ranks = [
+            next((rank for rank, n in enumerate(names) if n.fullmatch(value)), None)
+            for value in (alias, name)
+        ]
+        if None not in ranks:
+            return ranks[0] < ranks[1]
+    return False
+
+
+def with_configuration(arguments, configuration):
+    """Cargo's arguments with a --config that reaches the command compiling."""
+    index = 0
+    while index < len(arguments) and arguments[index].startswith("-"):
+        index += 2 if arguments[index] in {"--color", "--config", "-C", "-Z"} else 1
+    command = arguments[index] if index < len(arguments) else None
+    position = index + EXTERNAL_COMMANDS[command] if command in EXTERNAL_COMMANDS else 0
+    return [
+        *arguments[:position],
+        "--config",
+        str(configuration),
+        *arguments[position:],
+    ]
 
 
 def store_root(path):
@@ -424,6 +483,20 @@ class Worker:
                 "Workspace environment names cannot be private: "
                 + ", ".join(sorted(overlap))
             )
+        self.fixed_names = set(self.spec.get("fixed_environment_names", []))
+        # Runtime values come from the caller and never reach the compiler, and
+        # the others are rebound for each session: none can also be fixed.
+        if overlap := {
+            name
+            for name in self.fixed_names
+            if name in self.runtime_names | self.workspace_names | WORKER_NAMES
+            or name.startswith(self.runtime_prefixes)
+            or WORKER_RUNNER.fullmatch(name)
+        }:
+            raise ValueError(
+                "Fixed environment names cannot be runtime, private, workspace or "
+                "worker-managed: " + ", ".join(sorted(overlap))
+            )
         self.layout_names = self.workspace_names - set(
             self.spec.get("forward_environment_names", [])
         )
@@ -491,11 +564,13 @@ class Worker:
         self.environment = self.spec["environment"].copy()
         # Runtime values are deliberately absent from the compiler policy.
         for name, value in os.environ.items():
+            if name in self.workspace_names or self.fixed(name):
+                continue
             if name == BUILDER and not value:
                 # The driver treats an empty selection as unset. It must not
                 # hide the bootstrap's builder.
                 continue
-            if name not in self.workspace_names and (
+            if (
                 name in self.runtime_names
                 or name.startswith((*self.runtime_prefixes, "CARGO_PROFILE_"))
                 or name in self.spec.get("forward_environment_names", [])
@@ -529,6 +604,12 @@ class Worker:
             }
         )
 
+    def fixed(self, name):
+        """Whether a caller's value for `name` would displace a fixed one."""
+        return name in self.fixed_names or any(
+            displaces(name, fixed) for fixed in self.fixed_names
+        )
+
     @staticmethod
     def default_state():
         if state := os.environ.get("CARGO_DYNDRV_STATE"):
@@ -541,6 +622,31 @@ class Worker:
             / "cargo-dyndrv"
         ).absolute()
 
+    @staticmethod
+    def caller_cargo_home():
+        """The caller's CARGO_HOME, or None. Cargo ignores an empty one.
+
+        A relative one means the caller's directory, not the session's.
+        """
+        home = os.environ.get("CARGO_HOME")
+        if not home:
+            return None
+        return Path(os.environ.get("CARGO_DYNDRV_CALLER_CWD") or Path.cwd()) / home
+
+    def session_cargo_home(self):
+        """Cargo's home as a hybrid session names it, or None.
+
+        Cargo would read configuration in the workspace twice, and concatenate
+        its lists, if its home named the same files outside the mount.
+        """
+        home = self.caller_cargo_home()
+        if home is None:
+            return None
+        resolved = home.resolve()
+        if resolved.is_relative_to(self.workspace):
+            return self.logical / "ws" / resolved.relative_to(self.workspace)
+        return home
+
     def runtime_runner(self, stage):
         runner = stage / "runtime-runner.py"
         runner_code = (
@@ -548,7 +654,10 @@ class Worker:
         )
         if self.action == "run":
             runner_code += "os.chdir(os.environ['CARGO_DYNDRV_ORIGINAL_CWD'])\n"
-            self.environment["CARGO_DYNDRV_ORIGINAL_CWD"] = str(self.workspace)
+            # The cargo shim records where the command was started.
+            self.environment["CARGO_DYNDRV_ORIGINAL_CWD"] = os.environ.get(
+                "CARGO_DYNDRV_CALLER_CWD"
+            ) or str(self.workspace)
         content = runner_code + "os.execvpe(sys.argv[1],sys.argv[1:],os.environ)\n"
         if not runner.is_file() or runner.read_text() != content:
             runner.write_text(content)
@@ -658,9 +767,11 @@ class Worker:
             )
             self.environment["NIX_ENFORCE_PURITY"] = "0"
             # The launcher binds Cargo's expanded path, using the login template.
-            for name in ("CARGO_BUILD_BUILD_DIR", "CARGO_HOME", "HOME"):
+            for name in ("CARGO_BUILD_BUILD_DIR", "HOME"):
                 if name in os.environ:
                     self.environment[name] = os.environ[name]
+            if home := self.session_cargo_home():
+                self.environment["CARGO_HOME"] = str(home)
             for name in (
                 "SSH_AUTH_SOCK",
                 "VIRTUAL_ENV",
@@ -674,9 +785,9 @@ class Worker:
                 "all_proxy",
                 "no_proxy",
             ):
-                if name in os.environ:
+                if name in os.environ and not self.fixed(name):
                     self.environment[name] = os.environ[name]
-            if self.action in {"run", "test"}:
+            if self.action in {"run", "test", "bench"}:
                 self.runtime_runner(stage)
             settings = {
                 "socket": str(self.daemon.socket),
@@ -714,12 +825,9 @@ class Worker:
                 if self.arguments[:1] == ["nextest"]
                 else self.spec["cargo"]
             )
-            arguments = self.mapped_command(roots, arguments)
-            configuration = ["--config", str(self.logical / "vendor.toml")]
-            if self.arguments[:1] == ["nextest"]:
-                arguments[2:2] = configuration
-            else:
-                arguments[:0] = configuration
+            arguments = with_configuration(
+                self.mapped_command(roots, arguments), self.logical / "vendor.toml"
+            )
             run(
                 [
                     self.spec["driver"],
@@ -737,8 +845,13 @@ class Worker:
             )
 
     def staging_environment(self):
+        caller = {
+            name: value for name, value in os.environ.items() if not self.fixed(name)
+        }
+        if home := self.caller_cargo_home():
+            caller["CARGO_HOME"] = str(home)
         environment = (
-            os.environ | self.spec["environment"] | {"PATH": self.spec["runtime_path"]}
+            caller | self.spec["environment"] | {"PATH": self.spec["runtime_path"]}
         )
         return {
             name: value
@@ -959,6 +1072,22 @@ class Worker:
                 text=True,
             )
         )
+
+    def require_plain_clean(self):
+        """Reject arguments an audited `clean` would ignore, deleting regardless."""
+        # Callers may pass the whole Cargo command, as for any other action.
+        remaining = iter(self.arguments[self.arguments[:1] == ["clean"] :])
+        for argument in remaining:
+            if argument == "--manifest-path":
+                if not next(remaining, ""):
+                    raise ValueError("--manifest-path needs a value")
+            elif argument.split("=", 1)[0] == "--target-dir":
+                raise ValueError(
+                    "nix mode clean does not support --target-dir: it only deletes "
+                    "the worker's own target for this workspace"
+                )
+            elif not argument.startswith("--manifest-path="):
+                raise ValueError(f"nix mode clean does not support {argument!r}")
 
     def hybrid_target(self):
         arguments = []
@@ -1336,6 +1465,7 @@ class Worker:
             "check",
             "clippy",
             "test",
+            "bench",
             "list",
             "doc",
             "fmt",
@@ -1393,12 +1523,15 @@ class Worker:
                 "check",
                 "clippy",
                 "test",
+                "bench",
                 "list",
                 "doc",
                 "clean",
             }:
                 raise ValueError(f"hybrid mode does not support {self.action}")
             return self.hybrid()
+        if self.action == "clean":
+            self.require_plain_clean()
         with timings.phase("original_metadata"):
             metadata = self.original_metadata(locate=self.action in {"clean", "audit"})
         workspace = (
@@ -1484,9 +1617,7 @@ class Worker:
             stage.mkdir(exist_ok=True)
             with timings.phase("vendor_input"):
                 vendor = self.vendor_input(workspace / "Cargo.lock")
-            original_home = Path(
-                os.environ.get("CARGO_HOME", str(Path.home() / ".cargo"))
-            )
+            original_home = self.caller_cargo_home() or Path.home() / ".cargo"
             directories = [original_home]
             for parent in reversed(workspace.parents):
                 directories.append(parent / ".cargo")
@@ -1518,8 +1649,19 @@ class Worker:
                     else:
                         target[name] = value
 
+            # Cargo reads the staged workspace configuration itself. Merging it here
+            # too, when Cargo's home is that directory, would repeat its lists. One
+            # that is not staged, such as an ignored file, is only read from here.
+            staged = next(
+                (
+                    workspace / ".cargo" / name
+                    for name in ("config", "config.toml")
+                    if (stage / "workspace/.cargo" / name).is_file()
+                ),
+                None,
+            )
             for path in candidates:
-                if path.is_file():
+                if path.is_file() and not (staged and path.samefile(staged)):
                     value = tomllib.loads(
                         source_layout.configuration(
                             path, path.read_bytes(), layout["roots"]
@@ -1557,7 +1699,7 @@ class Worker:
                 }
             )
             runtime_names = set(self.runtime_names)
-            if self.action in {"run", "test"}:
+            if self.action in {"run", "test", "bench"}:
                 runtime_names.add(self.runtime_runner(stage))
             session.parent.mkdir(exist_ok=True)
             namespace_config = directory / "namespace.json"
